@@ -16,6 +16,8 @@ In aerospace, an **airframe** is the structure around the engine —
 controls, sensors and safety barriers that hold whichever engine you
 mount. Same idea, for agents.
 
+![airframe demo and trace](assets/demo.svg)
+
 ## ⚡ 60-second proof (0 API keys)
 
 ```bash
@@ -126,6 +128,26 @@ airframe trace       # latest audit trace tree (--json for CI)
 
 - **[API reference](docs/API.md)** — tools, budget, sensors, PII, guards, LangGraph, telemetry
 - **[ADR 0002](docs/adr/0002-budget-concurrency-model.md)** — budget gate concurrency model
+
+## How Airframe compares
+
+Airframe is not an orchestration framework — it is the governance layer
+you mount on one. Honest comparison (✅ built-in, ◐ partial / via
+callbacks or hosted platform, — not a feature):
+
+| Capability | LangGraph | CrewAI | OpenAI Agents SDK | Google ADK | Airframe |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Orchestration / agent runtime | ✅ | ✅ | ✅ | ✅ | — (by design) |
+| Framework-neutral governance layer | — | — | — | — | ✅ |
+| Human approval before tool execution | ✅ interrupt | ◐ hooks | ◐ guardrails | ◐ callbacks | ✅ |
+| Argument-aware approval (e.g. refund > ₹5,000) | ◐ hand-rolled | ◐ hand-rolled | ◐ hand-rolled | ◐ hand-rolled | ✅ ApprovalRule |
+| Atomic pre-flight budget reserve | — | — | — | — | ✅ |
+| MCP tool-call gating | ◐ adapter | ◐ adapter | ◐ local MCP | ◐ callbacks | ✅ govern_mcp_session |
+| Standalone audit log (no hosted platform) | ◐ LangSmith | ◐ AMP | ◐ dashboard | ◐ OTEL | ✅ JSONL traces |
+| PII redaction sensor | — | — | — | — | ✅ Presidio |
+
+Keep your framework for orchestration. Add Airframe for authorisation,
+limits and audit.
 
 ## Roadmap
 

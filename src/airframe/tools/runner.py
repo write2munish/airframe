@@ -125,7 +125,7 @@ class ToolRunner:
 
         # 3. Human-in-the-Loop approval gate check for destructive operations
         action_text = f"{tool_name} {json.dumps(args, default=str)}"
-        if self.approval_gate.requires_approval(action_text):
+        if self.approval_gate.requires_approval(tool_name, args):
             if self.approval_callback is None:
                 raise ApprovalRejectedError(
                     f"Operation '{action_text}' requires interactive human approval, "

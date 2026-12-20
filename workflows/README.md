@@ -1,8 +1,9 @@
 # Workflow Packs
 
-Self-contained packs that prove the harness on real work, ranked by how
-much governance they demonstrate. Start with the flagship denial demo in
-`examples/payments_agent_denial.py`; come here for depth.
+Optional runtime proof surface — not required to use the governance layer
+on your own stack (LangGraph, MCP, plain callables). These packs prove the
+harness on real work, ranked by how much governance they demonstrate.
+Start with `airframe demo`; come here for depth.
 
 ## Showcase
 

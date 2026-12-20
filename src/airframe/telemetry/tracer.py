@@ -6,13 +6,13 @@ durable JSONL span streaming with fsync, and an optional OpenTelemetry API bridg
 
 from __future__ import annotations
 
-from contextvars import ContextVar, Token
 import os
-from pathlib import Path
 import threading
 import time
-from typing import Any, Literal
 import uuid
+from contextvars import ContextVar, Token
+from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 

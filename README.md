@@ -57,8 +57,8 @@ model, mount governance around them.
 
 - **Governance first**: allowlists, approval gates, atomic budget gating, audit traces (table above)
 - **Executable guards + sensors**: Pydantic contracts and deterministic/semantic/LLM-judge checks with self-repair, not prose rules
-- **Swappable engines**: Gemini, Claude, OpenAI-compatible, Ollama/vLLM adapters
-- **Optional runtime**: workflow packs, topologies, worktree isolation and long-horizon state ship as proof surface under [`workflows/`](workflows/README.md) — not required to use the governance layer on your own stack
+- **Framework-neutral**: plain callables, LangGraph tools today (`airframe.integrations.langgraph`), MCP next
+- **Slim core**: governance, tools, sensors, telemetry, guards — the former agent runtime (packs, topologies, isolation) is archived on the `archive/runtime-v0.1` branch
 
 ---
 
@@ -81,25 +81,12 @@ airframe demo
 
 Source: [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py) (same logic, readable).
 
-Then run a workflow pack offline and inspect its audit trace:
+### 3. Mount it on your stack
 
-```bash
-airframe run workflows/patch-verifier -i "Write solve(x: int) -> int" --mock --trace
-airframe trace
-```
-
-Pack index: [workflows/README.md](workflows/README.md)
-
-### 3. Run live (optional)
-
-Set credentials only for the provider you plan to use; local Ollama works
-with zero keys at `http://localhost:11434/v1`:
-
-```bash
-export GEMINI_API_KEY=...
-export ANTHROPIC_API_KEY=...
-export OPENAI_API_KEY=...
-```
+Plain callables via `ToolRunner`, or LangGraph tools via
+`airframe.integrations.langgraph.govern_tools` — see the code example below.
+Optional extras: `airframe-harness[pii]` (Presidio redaction),
+`airframe-harness[langgraph]`.
 
 ### Developing Airframe itself
 
@@ -107,7 +94,7 @@ export OPENAI_API_KEY=...
 git clone https://github.com/write2munish/airframe.git
 cd airframe
 pip install -e ".[dev]"   # or: uv pip install -e ".[dev]"
-PYTHONPATH=src pytest tests/unit tests/integration -v
+PYTHONPATH=src pytest tests/unit -v
 ruff check --select E9 src tests
 ```
 
@@ -191,36 +178,18 @@ MCP client/server yet. Starter issues track each item.
 
 ---
 
-## Adding a Workflow
+## CLI
 
 ```bash
-airframe init workflow my-task --light   # minimal single-file pack
-airframe init workflow customer-support  # full multi-agent pack
-airframe run workflows/my-task -i "..." --mock --trace
-airframe test workflows/my-task --mock
-airframe compare workflows/my-task --baseline gemini-2.0-flash --candidate claude-3-5-sonnet --mock
-```
-
-Step-by-step: [docs/WRITING_WORKFLOWS.md](docs/WRITING_WORKFLOWS.md)
-
-### CLI tour
-
-```bash
-airframe demo                                   # flagship denial proof, 0 keys
-airframe run workflows/patch-verifier -i "Write solve(x: int) -> int" --mock --trace
-airframe run workflows/code-auditor-swarm -i "Audit login.py for SQL injection" --mock --trace
-airframe trace                                  # latest audit trace tree (--json for CI)
-airframe test workflows/pr-reviewer --mock      # semantic assertions + sensors, offline
-airframe compare workflows/pr-reviewer --baseline gemini-2.0-flash --candidate claude-3-5-sonnet --mock
-python3 workflows/java-jwt-triage/evolve.py     # regression-gated playbook evolution, 6 real bugs
+airframe demo        # flagship denial proof, 0 keys
+airframe info        # version and governance surface
+airframe trace       # latest audit trace tree (--json for CI)
 ```
 
 ---
 
 ## Documentation
 
-* **[docs/WRITING_WORKFLOWS.md](docs/WRITING_WORKFLOWS.md)**: Step-by-step guide to creating `--light` and multi-agent Workflow Packs.
-* **[docs/EXTENDING.md](docs/EXTENDING.md)**: Guide to extending adapters, tools, sensors, workspaces, topologies, traces, and self-improving loops.
-* **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: Core architectural principles, FR-1..FR-15 verification matrix, and NFRs.
-* **[docs/adr/0001-workflow-vs-container-isolation.md](docs/adr/0001-workflow-vs-container-isolation.md)**: ADR 0001: Workflow-Level Isolation vs. Container-Based Isolation.
-* **[docs/adr/0002-budget-concurrency-model.md](docs/adr/0002-budget-concurrency-model.md)**: ADR 0002: Budget Gate Concurrency Model — In-Process Atomic Reservation vs. Cross-Process & Lock-File Accounting.
+* **[docs/adr/0002-budget-concurrency-model.md](docs/adr/0002-budget-concurrency-model.md)**: ADR 0002: Budget Gate Concurrency Model — in-process atomic reservation.
+* **Examples**: [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py), [`examples/langgraph_governance.py`](examples/langgraph_governance.py)
+* **Archived runtime**: workflow packs, topologies and isolation from v0.1 live on the `archive/runtime-v0.1` branch.

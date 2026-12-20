@@ -1,6 +1,6 @@
 """Multi-tier sensor pipeline and evaluation modules."""
 
-from airframe.sensors.base import Sensor, SensorResult, SensorPipeline
+from airframe.sensors.base import Sensor, SensorPipeline, SensorResult
 from airframe.sensors.pii_presidio import PresidioPIISensor
 from airframe.sensors.schema import SchemaSensor
 from airframe.sensors.tier1_deterministic import (

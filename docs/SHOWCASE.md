@@ -11,8 +11,8 @@ If you installed Airframe editable (`pip install -e ".[dev]"`), run `airframe ..
 Execute workflows across all three Airframe topologies and pass `--trace` (`-t`) to inspect the live W3C execution span hierarchy immediately after completion:
 
 ```bash
-# Single-agent ReAct calculator pack (--light structure)
-airframe run workflows/basic-calculator \
+# Single-agent ReAct calculator pack
+airframe run workflows/calculator \
   -i "Calculate compound interest on ₹10,000 at 5% for 3 years" --mock --trace
 
 # Context-pruned geospatial weather pack
@@ -105,7 +105,6 @@ Measured progression:
 
 | Workflow Pack | Topology | Key Airframe Feature Highlighted |
 | :--- | :--- | :--- |
-| [`workflows/basic-calculator`](../workflows/basic-calculator/workflow.yaml) | `single-agent` | Minimal `--light` layout, AST-safe math tools, numeric assertions |
 | [`workflows/weather-forecaster`](../workflows/weather-forecaster/workflow.yaml) | `single-agent` | Async `httpx` payload pruning, `CoordinateAccuracySensor`, `ToolSequenceSensor` |
 | [`workflows/pr-reviewer`](../workflows/pr-reviewer/workflow.yaml) | `single-agent` | Blueprints, guides, `CodeReviewReport` contract, `severity`/`keyword` assertions |
 | [`workflows/calculator`](../workflows/calculator/workflow.yaml) | `single-agent` | Custom [`CompoundInterestMathSensor`](../workflows/calculator/sensors.py) verifying math independently |

@@ -6,6 +6,7 @@ workspace_mode: "inherit"
 entrypoint_agent: "financial-calculator"
 engine_binding: "gpt-4o-mini"
 tools:
+  - "calculate"
   - "calculate_compound_interest"
 
 system_prompt: |

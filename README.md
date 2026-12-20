@@ -208,7 +208,7 @@ workflows/<use-case-name>/
 airframe run workflows/calculator -i "Calculate compound interest on ₹10,000 at 5% for 3 years" --mock
 
 # Execute in deterministic dry-run verification mode and render hierarchical trace tree
-airframe run workflows/weather-forecaster -i "Will it rain in Bengaluru tomorrow at 3 PM?" --mock --trace
+airframe run workflows/patch-verifier -i "Write solve(x: int) -> int" --mock --trace
 
 # Inspect latest trace tree (or pass trace_id / file path / --json)
 airframe trace
@@ -269,7 +269,7 @@ airframe/
 │   ├── unit/                         # Deterministic unit suites (`test_adapters.py`, `test_budget_concurrency.py`, `test_cli.py`, `test_isolation.py`, `test_java_jwt_triage.py`, etc.)
 │   ├── integration/                  # End-to-end runtime, worktree crash recovery & governance suites (`test_system_integration.py`, `test_runtime_runner.py`)
 │   └── live/                         # Opt-in live vendor HTTP smoke tests (`AIRFRAME_LIVE_TESTS=1`)
-└── workflows/                        # Self-contained packs (`pr-reviewer`, `basic-calculator`, `calculator`, `weather-forecaster`, `java-jwt-triage`, `patch-verifier`, `code-auditor-swarm`)
+└── workflows/                        # Self-contained packs (`patch-verifier`, `code-auditor-swarm`, `java-jwt-triage`, `pr-reviewer`, `calculator`, `weather-forecaster` — see `workflows/README.md`)
 ```
 
 ---

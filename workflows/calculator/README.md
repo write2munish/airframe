@@ -229,3 +229,5 @@ airframe compare workflows/calculator \
   --candidate claude-3-5-sonnet \
   --live
 ```
+
+> This pack absorbed the former `basic-calculator` pack: the AST-safe `calculate` tool and `CalculationResult` contract live here now, alongside `calculate_compound_interest`. One calculator, two tools.

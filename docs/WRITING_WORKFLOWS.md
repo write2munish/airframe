@@ -30,7 +30,7 @@ workflows/my-light-wf/                      workflows/my-swarm-wf/
 ```
 
 Reference examples in this repo:
-* Lightweight `single-agent`: [`workflows/basic-calculator`](../workflows/basic-calculator/workflow.yaml), [`workflows/weather-forecaster`](../workflows/weather-forecaster/workflow.yaml)
+* Lightweight `single-agent`: [`workflows/calculator`](../workflows/calculator/workflow.yaml), [`workflows/weather-forecaster`](../workflows/weather-forecaster/workflow.yaml)
 * Lightweight `evaluator-optimizer`: [`workflows/patch-verifier`](../workflows/patch-verifier/workflow.yaml)
 * Full `orchestrator-workers`: [`workflows/code-auditor-swarm`](../workflows/code-auditor-swarm/workflow.yaml), [`workflows/pr-reviewer`](../workflows/pr-reviewer/workflow.yaml)
 

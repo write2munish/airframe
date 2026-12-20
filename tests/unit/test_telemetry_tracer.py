@@ -108,3 +108,12 @@ def test_sync_span_and_error_recording(tmp_path: Path) -> None:
     assert "RuntimeError: boom" in (by_name["tool.fail"].error or "")
     assert by_name["root.sync"].status == "ERROR"
     assert by_name["tool.fail"].parent_span_id == by_name["root.sync"].span_id
+
+
+def test_otel_bridge_is_opt_in(monkeypatch):
+    """Installed opentelemetry alone must not trigger span export."""
+    from airframe.telemetry.tracer import _try_get_otel_tracer
+
+    monkeypatch.delenv("AIRFRAME_OTEL", raising=False)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    assert _try_get_otel_tracer() is None

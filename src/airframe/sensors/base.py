@@ -70,7 +70,6 @@ class SensorPipeline:
         sorted_sensors = sorted(self.sensors, key=lambda s: s.tier)
         results: list[SensorResult] = []
 
-        current_tier = 1
         tier1_failed = False
 
         for sensor in sorted_sensors:

@@ -9,8 +9,8 @@ from airframe.tools.registry import (
 )
 from airframe.tools.runner import ToolExecutionResult, ToolRunner
 from airframe.tools.scoper import (
-    ContextBudgetExceededError,
     ContextBudgeter,
+    ContextBudgetExceededError,
     ContextDietWarning,
     ScopedToolInjector,
     ToolScopeExceededError,

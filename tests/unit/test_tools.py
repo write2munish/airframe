@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 import warnings
 
 import pytest
@@ -15,8 +14,8 @@ from airframe.governance.circuit_breakers import (
     StallDetector,
 )
 from airframe.tools import (
-    ContextBudgetExceededError,
     ContextBudgeter,
+    ContextBudgetExceededError,
     ContextDietWarning,
     ScopedToolInjector,
     ToolNotFoundError,

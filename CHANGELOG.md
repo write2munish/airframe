@@ -25,12 +25,25 @@ All notable changes to Airframe are documented here. The format follows
 
 ### Changed
 - README restructured around governance: pip-install-first quickstart,
-  threat-to-mechanism table, forward roadmap.
+  threat-to-mechanism table, examples table, forward roadmap.
+- Examples for every capability plus `docs/API.md` reference.
 - Slimmed to the governance core: the agent runtime (workflow packs,
   topologies, isolation, adapters) is archived on `archive/runtime-v0.1`.
   Dependencies shrink to pydantic + typer + rich.
 - CLI help and package docstring use governance-harness positioning
   everywhere; unused imports removed across src and tests.
+
+### Removed
+- Agent runtime from main: `airframe run/test/compare/init`, workflow
+  packs, topologies, isolation and model adapters. Archived on
+  `archive/runtime-v0.1`; pin 0.1.0 for those.
+
+### Fixed
+- PII sensor: URL entity no longer in defaults — its recognizer fetched
+  the Public Suffix List over the network and false-positived in emails.
+- Telemetry: OpenTelemetry bridge is opt-in (`AIRFRAME_OTEL=1` or
+  `OTEL_EXPORTER_OTLP_ENDPOINT`); installed opentelemetry alone no
+  longer exports spans to a default localhost collector.
 
 ## [0.1.0]
 

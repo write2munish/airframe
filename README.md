@@ -18,10 +18,7 @@ not rules in a prompt the model can argue with.
 
 ```bash
 pip install airframe-harness
-
-git clone https://github.com/write2munish/airframe.git
-cd airframe
-python examples/payments_agent_denial.py
+airframe demo
 ```
 
 A payments agent that may read a balance tries three things it must not
@@ -79,13 +76,11 @@ Python 3.10+. No API keys needed for the demo below.
 
 ### 2. See governance deny, in 60 seconds (0 API keys)
 
-The flagship example lives in the repo, so clone it:
-
 ```bash
-git clone https://github.com/write2munish/airframe.git
-cd airframe
-python examples/payments_agent_denial.py
+airframe demo
 ```
+
+Source: [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py) (same logic, readable).
 
 Then run a workflow pack offline and inspect its audit trace:
 
@@ -127,8 +122,7 @@ budget reservation raises:
 
 ```python
 import asyncio
-from airframe.governance import BudgetTracker, HumanApprovalGate
-from airframe.tools import ToolRegistry, ToolRunner
+from airframe import BudgetTracker, HumanApprovalGate, ToolRegistry, ToolRunner
 
 def get_balance(account_id: str) -> dict:
     """Read an account balance."""

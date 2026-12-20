@@ -22,7 +22,7 @@ def test_cli_info() -> None:
     """Test airframe info displays supported providers."""
     result = runner.invoke(app, ["info"])
     assert result.exit_code == 0
-    assert "Airframe Agent Operating System" in result.stdout
+    assert "governance harness for AI agents" in result.stdout
     assert "gemini" in result.stdout
     assert "anthropic" in result.stdout
     assert "openai_compatible" in result.stdout

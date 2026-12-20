@@ -70,65 +70,53 @@ In aerospace engineering, an **airframe** is the complete structural aircraft—
 
 ## ⚡ Installation & Quickstart
 
-### 1. Install (Python 3.10+ & Git)
+### 1. Install
+
+```bash
+pip install airframe-harness
+airframe --version
+```
+
+Python 3.10+. No API keys needed for the demo below.
+
+### 2. See governance deny, in 60 seconds (0 API keys)
+
+The flagship example lives in the repo, so clone it:
 
 ```bash
 git clone https://github.com/write2munish/airframe.git
 cd airframe
-pip install airframe-harness        # library + CLI
-# or, for development:
-pip install -e ".[dev]"             # or: uv pip install -e ".[dev]"
+python examples/payments_agent_denial.py
 ```
 
-Set credentials only for the cloud provider(s) you plan to run live (local Ollama works out of the box at `http://localhost:11434/v1` with zero API keys):
+Then run a workflow pack offline and inspect its audit trace:
 
 ```bash
-export GEMINI_API_KEY="..."      # Google Gemini
-export ANTHROPIC_API_KEY="..."   # Anthropic Claude
-export OPENAI_API_KEY="..."      # OpenAI
-```
-
-### 2. Verify CLI
-
-```bash
-airframe --version
-airframe info
-```
-
-### 3. 5-Minute Developer Showcase (0 API Keys Required)
-
-Run every topology directly from the CLI and inspect live W3C execution span trees with `--trace` / `airframe trace` (see [docs/SHOWCASE.md](docs/SHOWCASE.md) for the full tour):
-
-```bash
-# Evaluator-Optimizer loop + AST safety sensor + immediate trace tree:
 airframe run workflows/patch-verifier -i "Write solve(x: int) -> int" --mock --trace
-
-# Orchestrator-Workers swarm + parallel tool delegation + trace tree:
-airframe run workflows/code-auditor-swarm -i "Audit login.py for SQL injection" --mock --trace
-
-# Replay the latest hierarchical span tree anytime (or export JSON via --json):
 airframe trace
-
-# Verify semantic assertions & custom workflow sensors offline:
-airframe test workflows/patch-verifier --mock
-airframe test workflows/code-auditor-swarm --mock
-
-# Measure regression-gated playbook self-improvement on 6 real auth0/java-jwt bugs:
-python3 workflows/java-jwt-triage/evolve.py
 ```
 
-### 4. Run Automated Tests & Lint
+Full tour: [docs/SHOWCASE.md](docs/SHOWCASE.md) · pack index: [workflows/README.md](workflows/README.md)
+
+### 3. Run live (optional)
+
+Set credentials only for the provider you plan to use; local Ollama works
+with zero keys at `http://localhost:11434/v1`:
 
 ```bash
-# Run deterministic offline unit and integration suite (zero external API keys required):
+export GEMINI_API_KEY=...
+export ANTHROPIC_API_KEY=...
+export OPENAI_API_KEY=...
+```
+
+### Developing Airframe itself
+
+```bash
+git clone https://github.com/write2munish/airframe.git
+cd airframe
+pip install -e ".[dev]"   # or: uv pip install -e ".[dev]"
 PYTHONPATH=src pytest tests/unit tests/integration -v
-
-# Run required Ruff checks (matches .github/workflows/ci.yml):
 ruff check --select E9 src tests
-ruff check --select E4,E7,E9,F,I src/airframe/cli.py tests/unit/test_budget_concurrency.py tests/unit/test_workflows_and_diff.py
-
-# Run opt-in live vendor adapter smoke tests (requires AIRFRAME_LIVE_TESTS=1 + keys / Ollama):
-AIRFRAME_LIVE_TESTS=1 PYTHONPATH=src pytest tests/live -v
 ```
 
 ---

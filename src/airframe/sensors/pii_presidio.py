@@ -26,7 +26,10 @@ DEFAULT_ENTITIES = [
     "IN_AADHAAR",
     "IN_PAN",
     "IP_ADDRESS",
-    "URL",
+    # URL deliberately excluded: Presidio's URL recognizer fetches the
+    # Public Suffix List over the network (tldextract), which breaks
+    # offline/air-gapped use and false-positives inside email addresses.
+    # Opt in explicitly with entities=[..., "URL"] if you need it.
 ]
 
 _INSTALL_HINT = (

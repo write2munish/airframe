@@ -91,7 +91,7 @@ result.diagnostics["entity_counts"]    # types + counts, never values
 ```
 
 Default entities: PERSON, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD,
-IBAN_CODE, IN_AADHAAR, IN_PAN, IP_ADDRESS, URL.
+IBAN_CODE, IN_AADHAAR, IN_PAN, IP_ADDRESS. (URL is opt-in: its recognizer fetches the Public Suffix List over the network.)
 Example: [`examples/pii_redaction.py`](../examples/pii_redaction.py).
 
 ## Guards: payload bounds + schema

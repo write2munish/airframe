@@ -6,6 +6,7 @@ $$\text{Agent} = \text{Engine (Model)} + \text{Airframe (Harness)}$$
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![CI](https://github.com/write2munish/airframe/actions/workflows/ci.yml/badge.svg)](https://github.com/write2munish/airframe/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/airframe-harness.svg)](https://pypi.org/project/airframe-harness/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 Keep your framework and your model. Airframe is the chassis around them:
@@ -16,9 +17,10 @@ not rules in a prompt the model can argue with.
 ## ⚡ 60-second proof (0 API keys)
 
 ```bash
+pip install airframe-harness
+
 git clone https://github.com/write2munish/airframe.git
 cd airframe
-pip install -e .
 python examples/payments_agent_denial.py
 ```
 
@@ -35,6 +37,16 @@ DENY   budget reserve $25.00 -> Cost budget exceeded on pre-flight reserve: ...
 That is the whole idea: **authorisation, limits and operability for
 agents, enforced like payments infrastructure** — because a limit the
 model can talk its way past is not a limit.
+
+### What governance means here
+
+| Threat | Mechanism, in code |
+| :--- | :--- |
+| Agent calls a tool it was never granted | **Tool allowlist** — non-allowlisted calls denied before execution |
+| Agent does something destructive | **Human-approval gate** — destructive tools pause for a person, snake_case names included |
+| Agent burns budget in a retry loop | **Atomic budget gating** — reserve before the call, reconcile after, refund on failure (ADR 0002) |
+| Agent output violates the contract | **Executable guards + sensors** — deterministic, semantic and LLM-judge tiers with fast-fail |
+| Nobody can reconstruct what happened | **Audit traces** — every turn, tool call and denial in a trace tree |
 
 ---
 
@@ -63,7 +75,9 @@ In aerospace engineering, an **airframe** is the complete structural aircraft—
 ```bash
 git clone https://github.com/write2munish/airframe.git
 cd airframe
-pip install -e ".[dev]"   # or: uv pip install -e ".[dev]"
+pip install airframe-harness        # library + CLI
+# or, for development:
+pip install -e ".[dev]"             # or: uv pip install -e ".[dev]"
 ```
 
 Set credentials only for the cloud provider(s) you plan to run live (local Ollama works out of the box at `http://localhost:11434/v1` with zero API keys):

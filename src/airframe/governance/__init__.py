@@ -2,6 +2,7 @@
 
 from airframe.governance.circuit_breakers import (
     ApprovalRejectedError,
+    ApprovalRule,
     BudgetExceededError,
     BudgetReservation,
     BudgetTracker,
@@ -15,6 +16,7 @@ from airframe.governance.circuit_breakers import (
 
 __all__ = [
     "ApprovalRejectedError",
+    "ApprovalRule",
     "BudgetExceededError",
     "BudgetReservation",
     "BudgetTracker",

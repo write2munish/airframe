@@ -6,7 +6,7 @@ import re
 import threading
 import uuid
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -301,32 +301,85 @@ class RecursionLimiter:
             )
 
 
+@dataclass(frozen=True)
+class ApprovalRule:
+    """Argument-aware approval: require a human when a tool argument
+    crosses a threshold, e.g. ApprovalRule("refund_payment", "amount_inr", gt=5000).
+    """
+
+    tool: str
+    argument: str
+    gt: float | None = None
+    lt: float | None = None
+    equals: Any = None
+
+    def matches(self, tool_name: str, arguments: dict[str, Any]) -> bool:
+        if tool_name != self.tool or self.argument not in arguments:
+            return False
+        value = arguments[self.argument]
+        if self.equals is not None:
+            return bool(value == self.equals)
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return False
+        if self.gt is not None and value > self.gt:
+            return True
+        return self.lt is not None and value < self.lt
+
+
 class HumanApprovalGate:
-    """Flags destructive actions and requests interactive human confirmation before execution."""
+    """Flags destructive actions and requests human confirmation.
+
+    Matching is on the action/tool name only, normalised across
+    snake_case, camelCase and hyphenated forms. Argument values are
+    never pattern-matched (``{"date_format": "ISO"}`` is not destructive);
+    use ApprovalRule for argument-aware thresholds.
+    """
 
     DEFAULT_SENSITIVE_PATTERNS = [
         r"\brm\s+-[rf]{1,2}\b",
         r"\bdelete\b",
-        r"\bdrop\s+table\b",
+        r"\bdrop\s+(table|database|schema)\b",
         r"\bpush\s+--force\b",
-        r"\bformat\b",
+        r"\bformat\s+(disk|drive|volume)\b",
         r"\bshutdown\b",
+        r"\b(wire\s+transfer|payout|chargeback)\b",
+        r"\b(destroy|purge|wipe|terminate)\b",
     ]
 
-    def __init__(self, sensitive_patterns: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        sensitive_patterns: list[str] | None = None,
+        rules: list[ApprovalRule] | None = None,
+    ) -> None:
         self.sensitive_patterns = sensitive_patterns or self.DEFAULT_SENSITIVE_PATTERNS
+        self.rules = rules or []
 
-    def requires_approval(self, command_or_action: str) -> bool:
-        """Check if an action matches sensitive patterns.
+    @staticmethod
+    def _normalise(name: str) -> str:
+        spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)
+        return spaced.replace("_", " ").replace("-", " ")
 
-        Underscores are normalised to spaces first: tool names are usually
-        snake_case (``delete_customer_record``), and ``\\bdelete\\b`` would
-        otherwise miss them because ``_`` is a word character.
+    def requires_approval(
+        self,
+        command_or_action: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> bool:
+        """True if the action name is sensitive or an ApprovalRule matches.
+
+        ``command_or_action`` is the tool/action name. For backwards
+        compatibility a full action string is accepted, but only its
+        first token (the name) is matched when arguments are given.
         """
-        normalised = command_or_action.replace("_", " ")
+        name = command_or_action.split()[0] if arguments is not None else command_or_action
+        normalised = self._normalise(name)
+        # Shell-style tools: the command argument IS the action.
+        if arguments and isinstance(arguments.get("command"), str):
+            normalised += " " + arguments["command"]
         for pattern in self.sensitive_patterns:
             if re.search(pattern, normalised, flags=re.IGNORECASE):
                 return True
+        if arguments is not None:
+            return any(rule.matches(name, arguments) for rule in self.rules)
         return False
 
     def request_approval(

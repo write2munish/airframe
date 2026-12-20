@@ -144,3 +144,41 @@ airframe demo     # flagship denial proof, 0 API keys
 airframe info     # version and governance surface
 airframe trace    # latest audit trace tree
 ```
+
+## Shared Harness + MCP
+
+One pipeline for every adapter: reserve → allowlist → approval →
+execute → reconcile/refund → trace.
+
+```python
+from airframe import ApprovalRule, Harness, HumanApprovalGate
+
+harness = Harness(
+    allowed_tools=["get_balance", "refund_payment"],
+    approval_gate=HumanApprovalGate(
+        rules=[ApprovalRule("refund_payment", "amount_inr", gt=5000)]
+    ),
+    approval_callback=lambda action: False,
+)
+
+@harness.govern
+def refund_payment(account_id: str, amount_inr: float) -> dict: ...
+# small refunds run; >5000 needs a human; denials raise GovernanceDenied
+```
+
+Approval matching is name-based across snake_case/camelCase/hyphenated
+forms; argument values are not pattern-matched (except shell `command`
+arguments). Use `ApprovalRule` for thresholds.
+
+MCP sessions (any object with `call_tool(name, arguments)`):
+
+```python
+from airframe.integrations.mcp import govern_mcp_session
+
+session = govern_mcp_session(client_session, allowed_tools=["get_balance"],
+                             approval_callback=lambda action: False)
+result = await session.call_tool("refund_payment", {...})
+# denied: {"isError": True, "content": [...]} — never reaches the server
+```
+
+Example: [`examples/mcp_governance.py`](../examples/mcp_governance.py).

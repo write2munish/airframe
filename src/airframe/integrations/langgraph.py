@@ -20,13 +20,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable
 
-from airframe.governance import (
-    ApprovalRejectedError,
-    BudgetExceededError,
-    BudgetTracker,
-    HumanApprovalGate,
-)
-from airframe.tools import ToolRegistry, ToolRunner
+from airframe.governance import BudgetTracker, HumanApprovalGate
+from airframe.harness import GovernanceDenied, Harness
+from airframe.telemetry import AirframeTracer
 
 _INSTALL_HINT = (
     "LangGraph integration requires the optional extra: "
@@ -40,6 +36,8 @@ def govern_tools(
     approval_callback: Callable[[str], bool] | None = None,
     budget: BudgetTracker | None = None,
     estimated_cost_usd: float = 0.0,
+    approval_gate: HumanApprovalGate | None = None,
+    tracer: AirframeTracer | None = None,
 ) -> list[Any]:
     """Return governed copies of LangChain tools, same names and schemas.
 
@@ -51,47 +49,26 @@ def govern_tools(
     except ImportError as exc:
         raise ImportError(_INSTALL_HINT) from exc
 
-    registry = ToolRegistry()
+    harness = Harness(
+        allowed_tools=allowed_tools,
+        approval_gate=approval_gate,
+        approval_callback=approval_callback or (lambda _action: False),
+        budget=budget,
+        estimated_cost_usd=estimated_cost_usd,
+        tracer=tracer,
+    )
     for tool in tools:
         func = getattr(tool, "func", None) or getattr(tool, "_run", None)
         if func is None:
             raise TypeError(f"Cannot govern tool {tool!r}: no callable found")
-        registry.register(func, name=tool.name)
-
-    runner = ToolRunner(
-        registry=registry,
-        allowed_tools=allowed_tools,
-        approval_gate=HumanApprovalGate(),
-        approval_callback=approval_callback or (lambda _action: False),
-    )
+        harness.registry.register(func, name=tool.name)
 
     def make_governed(tool: Any) -> Any:
         async def governed_async(**kwargs: Any) -> Any:
-            reservation = None
-            if budget is not None and estimated_cost_usd > 0:
-                try:
-                    reservation = budget.reserve(
-                        estimated_cost_usd=estimated_cost_usd,
-                        label=f"langgraph tool {tool.name}",
-                    )
-                except BudgetExceededError as err:
-                    return f"DENIED by Airframe governance: {err}"
             try:
-                result = await runner.execute(tool.name, kwargs)
-            except ApprovalRejectedError as err:
-                if budget is not None:
-                    budget.refund(reservation)
+                return await harness.call(tool.name, kwargs)
+            except GovernanceDenied as err:
                 return f"DENIED by Airframe governance: {err}"
-            if not result.success:
-                if budget is not None:
-                    budget.refund(reservation)
-                return f"DENIED by Airframe governance: {result.error}"
-            if budget is not None and reservation is not None:
-                budget.reconcile(
-                    reservation, input_tokens=0, output_tokens=0,
-                    cost_usd=estimated_cost_usd,
-                )
-            return result.output
 
         def governed(**kwargs: Any) -> Any:
             return asyncio.run(governed_async(**kwargs))

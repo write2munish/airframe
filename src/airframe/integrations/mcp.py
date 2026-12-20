@@ -25,9 +25,11 @@ from airframe.telemetry import AirframeTracer
 class GovernedMCPSession:
     """Wraps an MCP ClientSession with Airframe governance."""
 
-    def __init__(self, session: Any, harness: Harness) -> None:
+    def __init__(self, session: Any, harness: Harness,
+                 allowed_tools: list[str] | None = None) -> None:
         self._session = session
         self._harness = harness
+        self._allowed = set(allowed_tools or [])
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._session, item)
@@ -38,17 +40,24 @@ class GovernedMCPSession:
         async def _forward(**kwargs: Any) -> Any:
             return await self._session.call_tool(name, kwargs)
 
-        # Register a forwarding callable so the shared pipeline governs it.
-        if name not in self._harness.registry:
+        # Only allowlisted names are registered: unknown-name spam
+        # cannot grow the registry. Non-allowlisted calls are denied
+        # by the pipeline without registration.
+        if name in self._allowed and name not in self._harness.registry:
             self._harness.registry.register(_forward, name=name)
         try:
             return await self._harness.call(name, args)
         except GovernanceDenied as err:
-            return {
-                "isError": True,
-                "content": [{"type": "text",
-                             "text": f"DENIED by Airframe governance: {err}"}],
-            }
+            text = f"DENIED by Airframe governance: {err}"
+            try:
+                from mcp.types import CallToolResult, TextContent
+
+                return CallToolResult(
+                    isError=True, content=[TextContent(type="text", text=text)]
+                )
+            except ImportError:
+                return {"isError": True,
+                        "content": [{"type": "text", "text": text}]}
 
 
 def govern_mcp_session(
@@ -69,4 +78,4 @@ def govern_mcp_session(
         estimated_cost_usd=estimated_cost_usd,
         tracer=tracer,
     )
-    return GovernedMCPSession(session, harness)
+    return GovernedMCPSession(session, harness, allowed_tools=allowed_tools)

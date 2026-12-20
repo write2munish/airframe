@@ -42,7 +42,7 @@ async def run_demo() -> list[str]:
 
     runner = ToolRunner(
         registry=registry,
-        tracer=AirframeTracer(),
+        tracer=(tracer := AirframeTracer()),
         allowed_tools=["get_balance", "delete_customer_record"],
         approval_gate=HumanApprovalGate(),
         approval_callback=lambda _action: False,  # the human says no
@@ -68,6 +68,9 @@ async def run_demo() -> list[str]:
         budget.reserve(estimated_cost_usd=25.00, label="unbounded research loop")
         lines.append("ALLOW  budget reserve $25.00 -> reserved (unexpected)")
     except BudgetExceededError as err:
+        with tracer.start_span("budget:reserve", kind="tool") as span:
+            span.set_attribute("decision", "DENY")
+            span.set_attribute("reason", str(err))
         lines.append(f"DENY   budget reserve $25.00 -> {err}")
 
     return lines

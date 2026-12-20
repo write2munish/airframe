@@ -83,3 +83,36 @@ def test_mcp_denied_calls_never_reach_server():
     assert ok == {"ok": True}
     assert denied["isError"] is True
     assert server.executed == ["get_balance"]
+
+
+def test_string_encoded_number_cannot_bypass_approval_rule():
+    harness = Harness(
+        allowed_tools=["refund_payment"],
+        approval_gate=HumanApprovalGate(
+            rules=[ApprovalRule("refund_payment", "amount_inr", gt=5000)]
+        ),
+        approval_callback=lambda _a: False,
+    )
+
+    @harness.govern
+    def refund_payment(account_id: str, amount_inr: float) -> dict:
+        """Refund."""
+        return {"refunded": amount_inr}
+
+    with pytest.raises(GovernanceDenied):
+        refund_payment("a", "99999")  # type: ignore[arg-type]
+
+
+def test_mcp_unknown_names_do_not_grow_registry():
+    class MockSession:
+        async def call_tool(self, name, arguments):
+            return {"ok": True}
+
+    session = govern_mcp_session(
+        MockSession(), allowed_tools=["get_balance"],
+        approval_callback=lambda _a: False,
+    )
+    for i in range(50):
+        result = asyncio.run(session.call_tool(f"unknown_{i}", {}))
+        assert result["isError"] is True
+    assert len(session._harness.registry._tools) == 0

@@ -6,19 +6,14 @@ All notable changes to Airframe are documented here. The format follows
 
 ## [Unreleased]
 
-### Added
-- `LICENSE` (MIT), `SECURITY.md`, and this changelog.
-
-### Fixed
-- Removed the invalid `typer[all]` extra from the dependency declaration
-  (newer Typer releases no longer provide an `all` extra, which produced an
-  install warning).
-- Set `asyncio_default_fixture_loop_scope` explicitly for pytest-asyncio to
-  silence the deprecation warning.
-
 ## [0.1.0]
 
+First public release, published to PyPI as `airframe-harness`
+(import name: `airframe`).
+
 ### Added
+- The governance harness for AI agents: executable guards, atomic budget
+  gating, human-approval gates and audit traces outside the prompt.
 - Swappable model-engine adapters (Gemini, Anthropic, OpenAI-compatible).
 - Executable guards and a multi-tier sensor pipeline (deterministic,
   semantic, LLM judge) with fast-fail short-circuiting.
@@ -27,3 +22,20 @@ All notable changes to Airframe are documented here. The format follows
 - Workspace isolation modes: inherit, branch (git worktree), sandbox.
 - Self-contained workflow packs under `workflows/`, including a 0-API-key
   mock demo: `airframe run workflows/patch-verifier --mock --trace`.
+- Flagship 0-API-key example, `examples/payments_agent_denial.py`: a payments
+  agent is allowed a balance check and denied a non-allowlisted refund, a
+  human-rejected destructive tool call, and an over-ceiling budget
+  reservation, each with an audit record.
+- `LICENSE` (MIT), `SECURITY.md`, and this changelog.
+- Trusted-publishing release workflow (`.github/workflows/publish.yml`):
+  publishing a GitHub Release uploads to PyPI via OIDC, no API token.
+
+### Fixed
+- `HumanApprovalGate` now matches destructive verbs in snake_case tool names
+  (for example `delete_customer_record`); previously `\bdelete\b` did not
+  match across the underscore, so such tools ran without approval.
+- Removed the invalid `typer[all]` extra from the dependency declaration
+  (newer Typer releases no longer provide an `all` extra, which produced an
+  install warning).
+- Set `asyncio_default_fixture_loop_scope` explicitly for pytest-asyncio to
+  silence the deprecation warning.

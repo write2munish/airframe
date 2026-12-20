@@ -153,7 +153,7 @@ tools = govern_tools(
 # hand `tools` to ToolNode / bind_tools as usual
 ```
 
-Runnable: [`examples/langgraph_governance.py`](examples/langgraph_governance.py).
+Runnable: [`examples/langgraph_governance.py`](examples/langgraph_governance.py), [`examples/pii_redaction.py`](examples/pii_redaction.py).
 
 Full version with the human-approval denial:
 [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py).
@@ -163,7 +163,7 @@ Full version with the human-approval denial:
 ## 🗺️ Roadmap
 
 Shipped in v0.1.0: executable guards, atomic budget gating, approval
-gates, audit traces, swappable engines, workflow packs. Next, in order:
+gates, audit traces, LangGraph mounting, PII redaction. Next, in order:
 
 1. **MCP governance** — wrap MCP tool calls in the same
    allowlist / budget / approval / audit path
@@ -191,5 +191,5 @@ airframe trace       # latest audit trace tree (--json for CI)
 ## Documentation
 
 * **[docs/adr/0002-budget-concurrency-model.md](docs/adr/0002-budget-concurrency-model.md)**: ADR 0002: Budget Gate Concurrency Model — in-process atomic reservation.
-* **Examples**: [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py), [`examples/langgraph_governance.py`](examples/langgraph_governance.py)
+* **Examples**: [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py), [`examples/langgraph_governance.py`](examples/langgraph_governance.py), [`examples/pii_redaction.py`](examples/pii_redaction.py)
 * **Archived runtime**: workflow packs, topologies and isolation from v0.1 live on the `archive/runtime-v0.1` branch.

@@ -166,6 +166,8 @@ tools = govern_tools(
 # hand `tools` to ToolNode / bind_tools as usual
 ```
 
+Runnable: [`examples/langgraph_governance.py`](examples/langgraph_governance.py).
+
 Full version with the human-approval denial:
 [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py).
 

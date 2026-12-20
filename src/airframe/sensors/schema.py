@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from airframe.adapters.base import extract_json_payload
+from airframe.guards.json_payload import extract_json_payload
 from airframe.sensors.base import Sensor, SensorResult
 
 if TYPE_CHECKING:

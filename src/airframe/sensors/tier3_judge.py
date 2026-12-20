@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
 
-from airframe.adapters.base import ModelAdapter
 from airframe.sensors.base import Sensor, SensorResult
+
+
+class JudgeAdapter(Protocol):
+    """Anything that can invoke a model and return a validated schema."""
+
+    async def invoke_contract(self, prompt: str, schema: type, **kwargs: Any) -> tuple[Any, Any]:
+        ...
 
 
 class RubricCriterion(BaseModel):
@@ -45,7 +51,7 @@ class ModelJudgeSensor(Sensor):
     def __init__(
         self,
         name: str,
-        adapter: ModelAdapter,
+        adapter: JudgeAdapter,
         rubric: JudgeRubric,
     ) -> None:
         self._name = name

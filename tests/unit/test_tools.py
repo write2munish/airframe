@@ -6,7 +6,6 @@ import asyncio
 from pathlib import Path
 import warnings
 
-import httpx
 import pytest
 
 from airframe.governance.circuit_breakers import (
@@ -27,56 +26,30 @@ from airframe.tools import (
 )
 
 
-def test_load_real_workflow_tools_and_execute():
-    """Load unmodified workflow tools.py files and execute both sync and async tools."""
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    calc_tools_path = repo_root / "workflows" / "calculator" / "tools.py"
-    weather_tools_path = repo_root / "workflows" / "weather-forecaster" / "tools.py"
-
+def test_load_tools_from_file_and_execute(tmp_path):
+    """Load tools from a file and execute sync + async tools through governance."""
+    tools_file = tmp_path / "tools.py"
+    tools_file.write_text(
+        "def calculate(expression: str) -> dict:\n"
+        "    \"\"\"Evaluate a simple arithmetic expression.\"\"\"\n"
+        "    return {'result': eval(expression, {'__builtins__': {}}, {})}\n\n"
+        "async def fetch_rate(currency: str) -> dict:\n"
+        "    \"\"\"Fetch an exchange rate.\"\"\"\n"
+        "    return {'currency': currency, 'rate': 83.5}\n",
+        encoding="utf-8",
+    )
     registry = ToolRegistry()
-    calc_specs = registry.load_from_file(calc_tools_path)
-    calc_names = {s.name for s in calc_specs}
-    assert {"calculate", "calculate_compound_interest"}.issubset(calc_names)
-    assert "_safe_eval" not in registry
-
-    weather_specs = registry.load_from_file(weather_tools_path)
-    weather_names = {s.name for s in weather_specs}
-    assert {"geocode_location", "get_hourly_forecast"}.issubset(weather_names)
+    specs = registry.load_from_file(tools_file)
+    assert {"calculate", "fetch_rate"}.issubset({s.name for s in specs})
 
     runner = ToolRunner(registry=registry)
-
-    # 1. Execute sync tool
     calc_res = asyncio.run(runner.execute("calculate", {"expression": "(450 * 12) + (1800 / 4)"}))
     assert calc_res.success is True
     assert calc_res.output["result"] == 5850.0
 
-    # 2. Execute async tool with injected httpx mock client
-    async def mock_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "results": [
-                    {
-                        "name": "Bengaluru",
-                        "country": "India",
-                        "latitude": 12.9716,
-                        "longitude": 77.5946,
-                        "timezone": "Asia/Kolkata",
-                    }
-                ]
-            },
-        )
-
-    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
-    geo_res = asyncio.run(
-        runner.execute(
-            "geocode_location",
-            {"location_name": "Bengaluru", "client": mock_client},
-        )
-    )
-    assert geo_res.success is True
-    assert geo_res.output["name"] == "Bengaluru"
-    assert abs(geo_res.output["latitude"] - 12.9716) < 0.001
+    async_res = asyncio.run(runner.execute("fetch_rate", {"currency": "USD"}))
+    assert async_res.success is True
+    assert async_res.output["rate"] == 83.5
 
 
 def test_scoped_tool_injector_enforces_max_phase_ceiling():

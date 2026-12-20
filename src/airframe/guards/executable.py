@@ -7,7 +7,7 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, Field, ValidationError
 
-from airframe.adapters.base import extract_json_payload
+from airframe.guards.json_payload import extract_json_payload
 
 T = TypeVar("T", bound=BaseModel)
 

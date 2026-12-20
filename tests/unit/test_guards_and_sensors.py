@@ -5,7 +5,6 @@ import json
 import pytest
 from pydantic import BaseModel
 
-from airframe.adapters.base import ModelAdapter, ModelResponse
 from airframe.guards import ExecutableGuard, GuardViolationError, PayloadBounds
 from airframe.sensors import (
     ExitCodeSensor,
@@ -164,15 +163,11 @@ def test_sensor_pipeline_fast_fail_short_circuit():
     """Test that when a Tier 1 sensor fails, Tier 3 LLM judge is SKIPPED to save tokens."""
     judge_called = False
 
-    class MockJudgeAdapter(ModelAdapter):
-        @property
-        def provider_name(self) -> str:
-            return "mock"
-
-        async def invoke(self, prompt: str, **kwargs) -> ModelResponse:
+    class MockJudgeAdapter:
+        async def invoke_contract(self, prompt: str, schema, **kwargs):
             nonlocal judge_called
             judge_called = True
-            return ModelResponse(content="", model_name="mock", provider="mock")
+            return schema(score=1.0, passed=True, reasoning="mock"), None
 
     rubric = JudgeRubric(
         rubric_id="code-quality",
@@ -180,7 +175,7 @@ def test_sensor_pipeline_fast_fail_short_circuit():
         criteria=[RubricCriterion(name="readability", description="Clean formatting")],
         passing_score=0.8,
     )
-    judge_sensor = ModelJudgeSensor(name="llm_judge", adapter=MockJudgeAdapter("mock"), rubric=rubric)
+    judge_sensor = ModelJudgeSensor(name="llm_judge", adapter=MockJudgeAdapter(), rubric=rubric)
 
     # Pipeline with failing Tier 1 and Tier 3 judge
     pipeline = SensorPipeline([

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any, Callable, Coroutine
 
 from pydantic import BaseModel, Field

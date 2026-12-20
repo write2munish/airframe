@@ -11,7 +11,7 @@ from airframe.adapters.base import extract_json_payload
 from airframe.sensors.base import Sensor, SensorResult
 
 if TYPE_CHECKING:
-    from airframe.guards.executable import PayloadBounds
+    pass
 
 T = TypeVar("T", bound=BaseModel)
 

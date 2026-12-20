@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
-import pytest
 from typer.testing import CliRunner
 
 # Add workflow pack directory to sys.path
@@ -18,7 +17,6 @@ if str(wf_path) not in sys.path:
     sys.path.insert(0, str(wf_path))
 
 from airframe.cli import app
-from airframe.sensors import SensorPipeline
 from airframe.workflows.loader import load_workflow
 from contracts import WeatherForecastReport
 from sensors import (

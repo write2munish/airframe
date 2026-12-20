@@ -47,24 +47,22 @@ model can talk its way past is not a limit.
 | Agent burns budget in a retry loop | **Atomic budget gating** — reserve before the call, reconcile after, refund on failure (ADR 0002) |
 | Agent output violates the contract | **Executable guards + sensors** — deterministic, semantic and LLM-judge tiers with fast-fail |
 | Nobody can reconstruct what happened | **Audit traces** — every turn, tool call and denial in a trace tree |
+| PII leaks into prompts, logs or traces | **Presidio PII sensor** — redacts before use, audits entity types only (`pip install airframe-harness[pii]`) |
 
 ---
 
 ## Overview
 
-In aerospace engineering, an **airframe** is the complete structural aircraft—including aerodynamics, flight controls, avionics, sensors, and structural safety barriers—built to operate independently of any specific propulsion unit. An airframe can mount a Pratt & Whitney, Rolls-Royce, or GE engine without changing the cockpit controls or safety tolerances.
+In aerospace, an **airframe** is the structure around the engine —
+controls, sensors and safety barriers that hold whichever engine you
+mount. Airframe is that structure for agents: keep your framework and
+model, mount governance around them.
 
-**Airframe** brings this exact paradigm to AI engineering. Beyond single-model evaluation, Airframe acts as a **governance harness** designed for:
-* **Swappable Model Engines**: Decoupled adapters for Google Gemini, Anthropic Claude, OpenAI, and local OSS models (Ollama, vLLM).
-* **Executable Guards Over Prose Rules**: Programmatic Pydantic v2 schema enforcement and automated self-repair loops.
-* **Guides Before, Sensors After**: Multi-tier sensor pipeline (Tier 1 deterministic, Tier 2 semantic, Tier 3 LLM judge) with fast-fail short-circuiting to save token costs.
-* **Unified Feedback Loop & Contract Repair**: Canonical `run_with_retry` / `FeedbackLoop` primitive where executable schema contracts operate as standard Tier 1 `SchemaSensor` components.
-* **Unified Workspace Isolation Dispatcher**: Single `get_workspace(mode, agent_id, repo_path)` factory supporting `"inherit"` (shared), `"branch"` (Git worktree), and `"sandbox"` (ephemeral tempdir).
-* **De-duped Governance & Atomic Budget Gating**: Single shared `Budget` model with `merge_with_override`, atomic pre-flight `BudgetTracker` reservation/reconciliation/refund (`reserve`/`reconcile`/`refund` + `SupervisorAgent` spawn gating per [ADR 0002](docs/adr/0002-budget-concurrency-model.md)), supporting both inline single-file workflows and full multi-agent directories.
-* **Long-Horizon Autonomy**: Multi-shift execution and disk-externalized state (`plan.md`, `task_queue.json`).
-* **Multi-Agent Topologies**: Supervisor/Worker fleets with independent Evaluator-Optimizer loops.
-* **Dual-Layer Isolation**: Context window partitioning (discarding noisy exploration tokens) + Git Worktree filesystem sandboxing.
-* **Self-Contained Workflow Packs**: Colocated domain packs under `workflows/<use-case>/`.
+- **Governance first**: allowlists, approval gates, atomic budget gating, audit traces (table above)
+- **Executable guards + sensors**: Pydantic contracts and deterministic/semantic/LLM-judge checks with self-repair, not prose rules
+- **Swappable engines**: Gemini, Claude, OpenAI-compatible, Ollama/vLLM adapters
+- **Isolation + long horizon**: git-worktree workspaces, crash-safe externalized state, multi-agent topologies
+- **Workflow packs**: self-contained use cases under [`workflows/`](workflows/README.md)
 
 ---
 
@@ -123,156 +121,76 @@ ruff check --select E9 src tests
 
 ## 🚀 30-Second Code Example
 
-### Swappable Engine with Executable Contract & Self-Repair
+Governance in code, no API key — an allowlisted tool runs, a
+non-allowlisted tool is denied before execution, and an over-ceiling
+budget reservation raises:
 
 ```python
 import asyncio
-from pydantic import BaseModel, Field
-from airframe.adapters import get_adapter
-from airframe.sensors import PythonASTSensor, RegexSensor, SensorPipeline
+from airframe.governance import BudgetTracker, HumanApprovalGate
+from airframe.tools import ToolRegistry, ToolRunner
 
-# 1. Define your canonical contract schema
-class GeneratedFunction(BaseModel):
-    function_name: str
-    docstring: str
-    code: str = Field(description="Executable Python code snippet.")
+def get_balance(account_id: str) -> dict:
+    """Read an account balance."""
+    return {"account_id": account_id, "balance_inr": 12500}
+
+def refund_payment(account_id: str, amount_inr: float) -> dict:
+    """Issue a refund. Registered, but not allowlisted below."""
+    return {"refunded_inr": amount_inr}
 
 async def main():
-    # 2. Pick any engine: 'gemini', 'anthropic', 'openai', or 'ollama'
-    # Swapping the engine requires changing just this one line!
-    engine = get_adapter(provider="gemini", model_name="gemini-2.0-flash")
+    registry = ToolRegistry()
+    registry.register(get_balance)
+    registry.register(refund_payment)
+    runner = ToolRunner(registry=registry, allowed_tools=["get_balance"],
+                        approval_gate=HumanApprovalGate(),
+                        approval_callback=lambda _action: False)
+    print(await runner.execute("get_balance", {"account_id": "acct_42"}))
+    # ALLOW: success=True, balance returned
+    print(await runner.execute("refund_payment",
+                               {"account_id": "acct_42", "amount_inr": 99999}))
+    # DENY: success=False, "Disallowed tool 'refund_payment' invoked"
+    BudgetTracker(max_cost_usd=1.00).reserve(estimated_cost_usd=25.00)
+    # raises BudgetExceededError before any spend
 
-    # 3. Invoke with automatic schema validation and self-repair loop
-    output, resp = await engine.invoke_contract(
-        prompt="Write a Python function to calculate the Fibonacci sequence.",
-        schema=GeneratedFunction,
-    )
-    print(f"Generated function '{output.function_name}' ({resp.latency_ms}ms)")
-
-    # 4. Run through multi-tier sensors (Tier 1 deterministic AST check)
-    pipeline = SensorPipeline([
-        PythonASTSensor(),  # Validates generated code compiles to valid Python AST
-        RegexSensor(name="no_eval", pattern=r"\beval\(", must_match=False), # Security guard
-    ])
-    results = await pipeline.run(output.code)
-    for res in results:
-        print(f"[{'PASS' if res.passed else 'FAIL'}] Tier {res.tier} {res.sensor_name}: {res.message}")
-
-if __name__ == "__main__":
-    asyncio.run(main())
+asyncio.run(main())
 ```
+
+Full version with the human-approval denial:
+[`examples/payments_agent_denial.py`](examples/payments_agent_denial.py).
 
 ---
 
-## 🗺️ Roadmap & Implementation Status
+## 🗺️ Roadmap
 
-| Milestone | Subsystem | Key Capabilities | Verification & Status |
-| :---: | :--- | :--- | :--- |
-| **Phase 1** | **Core Engine & Adapters** | Universal `ModelAdapter`, telemetry, Gemini/Claude/OpenAI/Ollama adapters, Jinja2 prompt profiler, CLI | ✅ **Completed** ([`test_adapters.py`](tests/unit/test_adapters.py), opt-in [`test_live_adapters.py`](tests/live/test_live_adapters.py)) |
-| **Phase 2** | **Guards & Sensor Pipeline** | `ExecutableGuard` (Pydantic v2), byte/line ceilings, Tier 1–3 sensors, fast-fail short-circuiting, `ToolRegistry` / phase scoping / `ToolRunner` | ✅ **Completed** ([`test_guards_and_sensors.py`](tests/unit/test_guards_and_sensors.py), [`test_tools.py`](tests/unit/test_tools.py)) |
-| **Phase 3** | **Dual-Layer Isolation** | `AgentBlueprint` manifests, locked `WorktreeManager` with `SIGKILL`/`SIGINT`/`SIGTERM` compensation & `WorktreeConflictError`, `ContextPartitioner` (`fsync` + `.corrupt_tail` recovery) | ✅ **Completed** ([`test_blueprints.py`](tests/unit/test_blueprints.py), [`test_isolation.py`](tests/unit/test_isolation.py)) · Container mode (`workspace_mode="container"`) **Deferred (per [ADR 0001](docs/adr/0001-workflow-vs-container-isolation.md))** |
-| **Phase 4** | **Multi-Agent, IPC & Runner** | Async typed `EventBus`, `SupervisorAgent` with `RecursionLimiter`, `EvaluatorOptimizerLoop`, `WorkflowRunner` (`single-agent`, `orchestrator-workers`, `evaluator-optimizer`), `AirframeTracer` W3C JSONL trace trees | ✅ **Completed** ([`test_orchestration.py`](tests/unit/test_orchestration.py), [`test_telemetry_tracer.py`](tests/unit/test_telemetry_tracer.py), [`test_runtime_runner.py`](tests/integration/test_runtime_runner.py)) · `router` topology **Not Implemented** |
-| **Phase 5** | **Long-Horizon Shifts & Governance** | Crash-safe `DiskStateManager` (`atomic_write_text`, re-entrant `flock`, `.bak` recovery), `ShiftTurnoverEngine` with git checkpointing & history wipe, thread-safe atomic-reservation `BudgetTracker` (`reserve`/`reconcile`/`refund`), `SupervisorAgent` budget gating (per **[ADR 0002](docs/adr/0002-budget-concurrency-model.md)**), `StallDetector`, `HumanApprovalGate`, `max_turns` & `timeout_seconds` | ✅ **Completed** ([`test_long_horizon_and_governance.py`](tests/unit/test_long_horizon_and_governance.py), [`test_budget_concurrency.py`](tests/unit/test_budget_concurrency.py), [`test_system_integration.py`](tests/integration/test_system_integration.py), [`test_runtime_runner.py`](tests/integration/test_runtime_runner.py)) |
-| **Phase 6** | **Workflow Packs & CLI Diff Engine**| `WorkflowPack` (`load_tools`, `load_sensors`, `entrypoint_agent`), `airframe run`/`test`/`compare`/`trace`/`init`, semantic `expected` assertions & custom sensor gates, differential scorecard comparator | ✅ **Completed** ([`test_cli.py`](tests/unit/test_cli.py), [`test_workflows_and_diff.py`](tests/unit/test_workflows_and_diff.py), [`test_weather_forecaster.py`](tests/unit/test_weather_forecaster.py), [`test_showcase_workflows.py`](tests/unit/test_showcase_workflows.py)) |
+Shipped in v0.1.0: executable guards, atomic budget gating, approval
+gates, audit traces, swappable engines, workflow packs. Next, in order:
+
+1. **MCP governance** — wrap MCP tool calls in the same
+   allowlist / budget / approval / audit path
+2. **Framework adapters** — LangGraph and OpenAI Agents SDK, so Airframe
+   mounts on the framework you already use
+3. **Durable approval gate** — pause, persist, resume after a human decides
+4. **Prompt-injection sensor** (PII redaction shipped: `PresidioPIISensor`, `airframe-harness[pii]`)
+5. **OpenTelemetry packaging** — the optional bridge exists; ship it as an installable extra with docs
+
+Honest limits today: budget gating is in-process (ADR 0002); there is no
+MCP client/server yet. Starter issues track each item.
 
 ---
 
-## Adding a New Workflow (Workflow Packs)
-
-Airframe follows a **Workflow Pack** pattern. To add a new use case, create a self-contained directory under `workflows/<use-case-name>/`:
-
-```
-workflows/<use-case-name>/
-├── workflow.yaml                # Master manifest: topology, agents, budget
-├── blueprints/                  # Agent blueprints (supervisor, workers, evaluators)
-│   ├── supervisor.yaml
-│   ├── worker.yaml
-│   └── evaluator.yaml
-├── guides/                      # Task instructions & prompt templates
-│   ├── task_spec.md
-│   └── prompt.jinja2
-├── guards/                      # Pydantic v2 output schemas & contracts
-│   └── contracts.py
-├── sensors/                     # Tier 1, 2, and 3 verification checks
-│   ├── deterministic.py
-│   └── rubric.yaml
-├── tools/                       # Scoped tools / MCP connectors
-│   └── custom_tools.py
-└── testbed/                     # Smoke tests and golden regression cases
-    ├── smoke.yaml
-    └── benchmark.yaml
-```
-
-### CLI Workflow Commands
+## Adding a Workflow
 
 ```bash
-# Execute a workflow end-to-end in deterministic offline mode with contract & sensor validation
-airframe run workflows/calculator -i "Calculate compound interest on ₹10,000 at 5% for 3 years" --mock
-
-# Execute in deterministic dry-run verification mode and render hierarchical trace tree
-airframe run workflows/patch-verifier -i "Write solve(x: int) -> int" --mock --trace
-
-# Inspect latest trace tree (or pass trace_id / file path / --json)
-airframe trace
-
-# Run local regression testbed offline (pass --live to enforce provider API keys)
-airframe test workflows/pr-reviewer --mock
-
-# Benchmark model swap (pass --mock offline, or set keys for both engines to compare live)
-airframe compare workflows/pr-reviewer \
-  --baseline gemini-2.0-flash \
-  --candidate claude-3-5-sonnet \
-  --mock
-
-# Scaffold a minimal, single-file workflow (lightweight mode, no empty subdirectories)
-airframe init workflow my-task --light
-
-# Scaffold a full multi-agent workflow pack
-airframe init workflow customer-support
+airframe init workflow my-task --light   # minimal single-file pack
+airframe init workflow customer-support  # full multi-agent pack
+airframe run workflows/my-task -i "..." --mock --trace
+airframe test workflows/my-task --mock
+airframe compare workflows/my-task --baseline gemini-2.0-flash --candidate claude-3-5-sonnet --mock
 ```
 
----
-
-## Complete Repository Structure
-
-```
-airframe/
-├── .github/workflows/ci.yml          # Required CI workflow (pytest + ruff)
-├── CONTRIBUTING.md                   # Local checks, commit policy, correctness gates
-├── examples/
-│   └── payments_agent_denial.py      # Flagship 0-key demo: 1 allow, 3 denials
-├── README.md                         # Project overview and quickstart
-├── pyproject.toml                    # Package metadata and dependencies
-├── docs/
-│   ├── SHOWCASE.md                   # 5-minute developer quickstart & CLI showcase guide
-│   ├── WRITING_WORKFLOWS.md          # Step-by-step Workflow Pack authoring handbook
-│   ├── EXTENDING.md                  # Plug-in guide: adapters, sensors, tools, workspaces, self-improvement
-│   ├── ARCHITECTURE.md               # Architectural principles, FR-1..FR-15 verification matrix, NFRs
-│   └── adr/                          # Architecture Decision Records (ADR 0001, ADR 0002)
-│
-├── src/
-│   └── airframe/
-│       ├── adapters/                 # Swappable model engines (Gemini, Claude, OpenAI, Ollama)
-│       ├── guards/                   # Executable guards, Pydantic schemas, repair loops
-│       ├── sensors/                  # Tier 1 deterministic, Tier 2 semantic, Tier 3 judges
-│       ├── blueprints/               # Agent manifests & schema validation (Phase 3)
-│       ├── isolation/                # Locked Git worktree manager, transcript partitioner (Phase 3)
-│       ├── orchestration/            # Supervisor, Evaluator-Optimizer, shift turnover (Phase 4, 5)
-│       ├── ipc/                      # Async mailbox, event bus, cancellation cascades (Phase 4)
-│       ├── tools/                    # Tool registry, phase scoper (max 5/phase), ToolRunner (FR-4)
-│       ├── governance/               # Atomic-reservation BudgetTracker, stall/recursion detectors, HITL gates (Phase 5)
-│       ├── state/                    # Crash-safe state externalizer (`atomic_write_text`, `.bak`) (Phase 5)
-│       ├── runner/                   # Canonical `WorkflowRunner` & ReAct loop runtime (FR-10..FR-13)
-│       ├── telemetry/                # Hierarchical JSONL `AirframeTracer`, scorecards, diff reports (FR-14)
-│       ├── workflows/                # WorkflowPack manifest, tool & sensor loader (FR-15)
-│       └── cli.py                    # CLI (`airframe run`, `test`, `compare`, `trace`, `init`)
-│
-├── tests/
-│   ├── unit/                         # Deterministic unit suites (`test_adapters.py`, `test_budget_concurrency.py`, `test_cli.py`, `test_isolation.py`, `test_java_jwt_triage.py`, etc.)
-│   ├── integration/                  # End-to-end runtime, worktree crash recovery & governance suites (`test_system_integration.py`, `test_runtime_runner.py`)
-│   └── live/                         # Opt-in live vendor HTTP smoke tests (`AIRFRAME_LIVE_TESTS=1`)
-└── workflows/                        # Self-contained packs (`patch-verifier`, `code-auditor-swarm`, `java-jwt-triage`, `pr-reviewer`, `calculator`, `weather-forecaster` — see `workflows/README.md`)
-```
+Step-by-step: [docs/WRITING_WORKFLOWS.md](docs/WRITING_WORKFLOWS.md) ·
+CLI tour: [docs/SHOWCASE.md](docs/SHOWCASE.md)
 
 ---
 

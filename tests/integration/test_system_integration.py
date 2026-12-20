@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import pytest
 
-from airframe.governance import BudgetExceededError, BudgetTracker, StallDetector, StallDetectedError
+from airframe.governance import BudgetExceededError, BudgetTracker
 from airframe.ipc import EventBus, LifecycleManager
 from airframe.isolation import WorktreeManager, get_workspace
 from airframe.orchestration import (

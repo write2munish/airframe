@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
-import shutil
 from pathlib import Path
 from typing import Any, Literal
 

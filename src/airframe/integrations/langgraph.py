@@ -52,12 +52,10 @@ def govern_tools(
         raise ImportError(_INSTALL_HINT) from exc
 
     registry = ToolRegistry()
-    originals: dict[str, Any] = {}
     for tool in tools:
         func = getattr(tool, "func", None) or getattr(tool, "_run", None)
         if func is None:
             raise TypeError(f"Cannot govern tool {tool!r}: no callable found")
-        originals[tool.name] = tool
         registry.register(func, name=tool.name)
 
     runner = ToolRunner(
@@ -68,25 +66,39 @@ def govern_tools(
     )
 
     def make_governed(tool: Any) -> Any:
-        def governed(**kwargs: Any) -> Any:
+        async def governed_async(**kwargs: Any) -> Any:
+            reservation = None
             if budget is not None and estimated_cost_usd > 0:
                 try:
-                    budget.reserve(
+                    reservation = budget.reserve(
                         estimated_cost_usd=estimated_cost_usd,
                         label=f"langgraph tool {tool.name}",
                     )
                 except BudgetExceededError as err:
                     return f"DENIED by Airframe governance: {err}"
             try:
-                result = asyncio.run(runner.execute(tool.name, kwargs))
+                result = await runner.execute(tool.name, kwargs)
             except ApprovalRejectedError as err:
+                if budget is not None:
+                    budget.refund(reservation)
                 return f"DENIED by Airframe governance: {err}"
             if not result.success:
+                if budget is not None:
+                    budget.refund(reservation)
                 return f"DENIED by Airframe governance: {result.error}"
+            if budget is not None and reservation is not None:
+                budget.reconcile(
+                    reservation, input_tokens=0, output_tokens=0,
+                    cost_usd=estimated_cost_usd,
+                )
             return result.output
+
+        def governed(**kwargs: Any) -> Any:
+            return asyncio.run(governed_async(**kwargs))
 
         return StructuredTool.from_function(
             func=governed,
+            coroutine=governed_async,
             name=tool.name,
             description=tool.description,
             args_schema=tool.args_schema,

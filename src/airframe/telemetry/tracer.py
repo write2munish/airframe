@@ -55,7 +55,7 @@ def _try_get_otel_tracer() -> Any:
     ):
         return None
     try:
-        from opentelemetry import trace as otel_trace  # type: ignore[import-not-found]
+        from opentelemetry import trace as otel_trace
         return otel_trace.get_tracer("airframe")
     except Exception:
         return None
@@ -211,6 +211,7 @@ def build_trace_tree(spans: list[SpanRecord]) -> dict[str, Any]:
     nodes: dict[str, dict[str, Any]] = {}
     for s in spans:
         d = s.model_dump()
+        d["duration_ms"] = s.duration_ms
         d["children"] = []
         nodes[s.span_id] = d
 

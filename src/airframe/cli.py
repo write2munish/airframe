@@ -80,9 +80,24 @@ def trace(
         console.print_json(json.dumps(tree))
         return
 
-    def render(node: dict, parent: RichTree) -> None:
-        branch = parent.add(str(node.get("name", "span")))
-        for child in node.get("children", []):
+    def render(node: dict[str, object], parent: RichTree) -> None:
+        attrs = node.get("attributes") or {}
+        assert isinstance(attrs, dict)
+        label = str(node.get("name", "span"))
+        decision = attrs.get("decision")
+        if decision:
+            label += f" [{decision}]"
+        if node.get("status") and node["status"] != "OK":
+            label += f" status={node['status']}"
+        if node.get("duration_ms") is not None:
+            label += f" {node['duration_ms']:.1f}ms"
+        reason = attrs.get("reason") or node.get("error")
+        if reason:
+            label += f" — {reason}"
+        branch = parent.add(label)
+        children = node.get("children") or []
+        assert isinstance(children, list)
+        for child in children:
             render(child, branch)
 
     root = RichTree(f"Trace {trace_file.stem}")

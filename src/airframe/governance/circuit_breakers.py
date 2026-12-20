@@ -319,6 +319,11 @@ class ApprovalRule:
         value = arguments[self.argument]
         if self.equals is not None:
             return bool(value == self.equals)
+        if isinstance(value, str):
+            try:
+                value = float(value)
+            except ValueError:
+                return False
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return False
         if self.gt is not None and value > self.gt:

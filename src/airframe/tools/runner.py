@@ -123,9 +123,21 @@ class ToolRunner:
                 latency_ms=(time.perf_counter() - start_t) * 1000.0,
             )
 
-        # 3. Human-in-the-Loop approval gate check for destructive operations
-        action_text = f"{tool_name} {json.dumps(args, default=str)}"
-        if self.approval_gate.requires_approval(tool_name, args):
+        # 3. Coerce arguments BEFORE approval: rules must see typed values,
+        #    not raw strings ("99999" must not bypass a >5000 rule).
+        try:
+            call_kwargs = reg_tool.args_model(**args).model_dump()
+        except Exception as validation_err:
+            return ToolExecutionResult(
+                tool_name=tool_name,
+                success=False,
+                error=f"ValidationError: {validation_err}",
+                latency_ms=(time.perf_counter() - start_t) * 1000.0,
+            )
+
+        # 4. Human-in-the-Loop approval gate check for destructive operations
+        action_text = f"{tool_name} {json.dumps(call_kwargs, default=str)}"
+        if self.approval_gate.requires_approval(tool_name, call_kwargs):
             if self.approval_callback is None:
                 raise ApprovalRejectedError(
                     f"Operation '{action_text}' requires interactive human approval, "
@@ -133,10 +145,8 @@ class ToolRunner:
                 )
             self.approval_gate.request_approval(action_text, self.approval_callback)
 
-        # 4. Validate/coerce input arguments with Pydantic model and invoke
+        # 5. Invoke with coerced arguments
         try:
-            validated_args = reg_tool.args_model(**args)
-            call_kwargs = validated_args.model_dump()
 
             if inspect.iscoroutinefunction(reg_tool.fn):
                 output = await reg_tool.fn(**call_kwargs)

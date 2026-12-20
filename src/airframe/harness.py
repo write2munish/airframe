@@ -67,6 +67,13 @@ class Harness:
                     label=f"tool {name}",
                 )
             except BudgetExceededError as err:
+                tracer = self.runner.tracer
+                if tracer is not None:
+                    with tracer.start_span(
+                        f"tool:{name}", kind="tool", attributes={"tool": name}
+                    ) as span:
+                        span.set_attribute("decision", "DENY")
+                        span.set_attribute("reason", str(err))
                 raise GovernanceDenied(str(err)) from err
         try:
             result = await self.runner.execute(name, arguments)
@@ -74,6 +81,11 @@ class Harness:
             if self.budget is not None:
                 self.budget.refund(reservation)
             raise GovernanceDenied(str(err)) from err
+        except BaseException:
+            # CancelledError, StallDetectedError, anything: never leak.
+            if self.budget is not None:
+                self.budget.refund(reservation)
+            raise
         if not result.success:
             if self.budget is not None:
                 self.budget.refund(reservation)

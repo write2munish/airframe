@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "airframe-harness"
 version = "0.1.0"
-description = "The engineering chassis and operating system for reliable, long-horizon AI agents and swappable model engines."
+description = "The governance harness for AI agents: executable guards, atomic budget gating, approval gates and audit traces outside the prompt."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

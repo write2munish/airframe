@@ -153,7 +153,7 @@ tools = govern_tools(
 # hand `tools` to ToolNode / bind_tools as usual
 ```
 
-Runnable: [`examples/langgraph_governance.py`](examples/langgraph_governance.py), [`examples/pii_redaction.py`](examples/pii_redaction.py).
+Runnable: [`examples/langgraph_governance.py`](examples/langgraph_governance.py), [`examples/pii_redaction.py`](examples/pii_redaction.py), [`examples/sensors_and_guards.py`](examples/sensors_and_guards.py), [`examples/budget_and_traces.py`](examples/budget_and_traces.py).
 
 Full version with the human-approval denial:
 [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py).
@@ -190,6 +190,7 @@ airframe trace       # latest audit trace tree (--json for CI)
 
 ## Documentation
 
+* **[docs/API.md](docs/API.md)**: API reference — tools, budget, sensors, PII, guards, LangGraph, telemetry.
 * **[docs/adr/0002-budget-concurrency-model.md](docs/adr/0002-budget-concurrency-model.md)**: ADR 0002: Budget Gate Concurrency Model — in-process atomic reservation.
-* **Examples**: [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py), [`examples/langgraph_governance.py`](examples/langgraph_governance.py), [`examples/pii_redaction.py`](examples/pii_redaction.py)
+* **Examples**: [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py), [`examples/langgraph_governance.py`](examples/langgraph_governance.py), [`examples/pii_redaction.py`](examples/pii_redaction.py), [`examples/sensors_and_guards.py`](examples/sensors_and_guards.py), [`examples/budget_and_traces.py`](examples/budget_and_traces.py)
 * **Archived runtime**: workflow packs, topologies and isolation from v0.1 live on the `archive/runtime-v0.1` branch.

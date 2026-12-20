@@ -1,0 +1,146 @@
+# Airframe API reference
+
+Governance core only. Everything below is importable from `airframe`
+unless a submodule path is shown. Runnable examples for each area are
+in [`examples/`](../examples/).
+
+## Tools: allowlist + approval
+
+```python
+from airframe import HumanApprovalGate, ToolRegistry, ToolRunner
+
+registry = ToolRegistry()
+registry.register(get_balance)                 # sync or async callable
+registry.load_from_file("tools.py")            # or load a module of tools
+
+runner = ToolRunner(
+    registry=registry,
+    allowed_tools=["get_balance"],             # everything else denied
+    approval_gate=HumanApprovalGate(),         # destructive names need a human
+    approval_callback=lambda action: False,    # your UI / Slack / CLI prompt
+)
+result = await runner.execute("get_balance", {"account_id": "acct_42"})
+# result.success / result.output / result.error
+```
+
+- `HumanApprovalGate(sensitive_patterns=None)` — regex list; defaults
+  catch `delete`, `drop table`, `rm -rf`, `push --force`, `format`,
+  `shutdown`. Snake_case names are normalised, so
+  `delete_customer_record` matches `\bdelete\b`.
+- Denials raise/return before execution: `ApprovalRejectedError` for
+  human rejection; non-allowlisted tools return a failed result.
+
+## Budget: atomic reserve / reconcile / refund
+
+```python
+from airframe import BudgetExceededError, BudgetTracker
+
+budget = BudgetTracker(max_cost_usd=1.00)      # and/or max_tokens=...
+reservation = budget.reserve(estimated_cost_usd=0.40, label="model call")
+# ... make the call ...
+budget.reconcile(reservation, input_tokens=1200, output_tokens=300, cost_usd=0.30)
+budget.refund(reservation)                     # failed call: budget restored
+```
+
+Reservations are atomic under concurrency — parallel agents cannot
+overshoot the ceiling. Overshoot raises `BudgetExceededError` at
+reserve time, before money is spent. See
+[ADR 0002](adr/0002-budget-concurrency-model.md) and
+[`examples/budget_and_traces.py`](../examples/budget_and_traces.py).
+
+## Sensors: verify output in tiers
+
+```python
+from airframe import Sensor, SensorPipeline, SensorResult
+from airframe.sensors.tier1_deterministic import (
+    ExitCodeSensor, KeywordSensor, PythonASTSensor, RegexSensor,
+)
+
+pipeline = SensorPipeline([PythonASTSensor(), KeywordSensor("k", ["def solve"])])
+results = await pipeline.run(candidate_text)   # list[SensorResult]
+```
+
+- Tier 1 deterministic: `PythonASTSensor`, `RegexSensor(name, pattern, must_match=True)`,
+  `KeywordSensor(name, required_keywords)`, `ExitCodeSensor`.
+- Tier 2 semantic (`airframe.sensors.tier2_semantic`):
+  `ToolCallValidatorSensor`, `TokenOverlapSensor`.
+- Tier 3 judge (`airframe.sensors.tier3_judge`): `ModelJudgeSensor`
+  with a `JudgeRubric`; bring any adapter implementing `JudgeAdapter`.
+- Custom sensor: subclass `Sensor`, implement `name`, `tier`,
+  `async evaluate(candidate, context=None) -> SensorResult`.
+  Tier 1 failures short-circuit expensive tiers.
+- Example: [`examples/sensors_and_guards.py`](../examples/sensors_and_guards.py).
+
+## PII redaction (optional extra)
+
+```bash
+pip install 'airframe-harness[pii]' && python -m spacy download en_core_web_sm
+```
+
+```python
+from airframe import PresidioPIISensor
+
+sensor = PresidioPIISensor(
+    mode="redact",                 # or "block"
+    score_threshold=0.3,           # Indian phone/PAN score below 0.5
+    custom_patterns={"ACCOUNT_ID": r"acct_\d+"},
+)
+result = await sensor.evaluate(text)
+result.diagnostics["redacted_text"]    # safe for prompt/log/trace
+result.diagnostics["entity_counts"]    # types + counts, never values
+```
+
+Default entities: PERSON, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD,
+IBAN_CODE, IN_AADHAAR, IN_PAN, IP_ADDRESS, URL.
+Example: [`examples/pii_redaction.py`](../examples/pii_redaction.py).
+
+## Guards: payload bounds + schema
+
+```python
+from airframe.guards.executable import ExecutableGuard, PayloadBounds
+
+guard = ExecutableGuard(schema=MyPydanticModel,
+                        bounds=PayloadBounds(max_bytes=8192, max_lines=200,
+                                             forbidden_substrings=["sk-"]))
+guard.check_bounds(raw_text)       # raises GuardViolationError
+```
+
+## LangGraph mounting (optional extra)
+
+```bash
+pip install 'airframe-harness[langgraph]'
+```
+
+```python
+from airframe.integrations.langgraph import govern_tools
+
+tools = govern_tools([get_balance, refund_payment],
+                     allowed_tools=["get_balance"],
+                     approval_callback=lambda action: False,
+                     budget=budget, estimated_cost_usd=0.05)
+# hand `tools` to ToolNode / bind_tools; denials return as tool results
+```
+
+Example: [`examples/langgraph_governance.py`](../examples/langgraph_governance.py).
+
+## Telemetry: audit traces
+
+```python
+from airframe.telemetry import AirframeTracer
+
+tracer = AirframeTracer(trace_dir=".airframe/traces")
+with tracer.start_span("agent_run", kind="root"):
+    with tracer.start_span("model_call", kind="model", attributes={"label": "call 1"}):
+        ...
+```
+
+Span kinds: `root`, `supervisor`, `worker`, `model`, `tool`, `sensor`.
+Traces are durable JSONL; inspect with `airframe trace` (`--json` for CI).
+
+## CLI
+
+```bash
+airframe demo     # flagship denial proof, 0 API keys
+airframe info     # version and governance surface
+airframe trace    # latest audit trace tree
+```

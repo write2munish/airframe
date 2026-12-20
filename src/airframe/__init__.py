@@ -15,7 +15,7 @@ from airframe.governance import (
 from airframe.sensors import PresidioPIISensor, Sensor, SensorPipeline, SensorResult
 from airframe.tools import ToolRegistry, ToolRunner
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ApprovalRejectedError",

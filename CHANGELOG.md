@@ -6,6 +6,29 @@ All notable changes to Airframe are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
+### Added
+- `airframe demo`: the flagship governance proof ships inside the package.
+  `pip install airframe-harness && airframe demo` prints 1 allow / 3 denials
+  with zero API keys and no clone.
+- Top-level governance API: `from airframe import ToolRegistry, ToolRunner,
+  BudgetTracker, HumanApprovalGate, PresidioPIISensor, SensorPipeline`.
+- `PresidioPIISensor` (optional `airframe-harness[pii]` extra): PII redaction
+  via Microsoft Presidio before prompt/log/trace, including IN_AADHAAR and
+  IN_PAN recognizers and custom account-ID patterns. Diagnostics carry
+  entity types and counts only, never original values.
+- Issue and PR templates; starter issues for MCP governance, LangGraph
+  adapter, durable approval, prompt-injection sensor and OTel packaging.
+
+### Changed
+- README restructured around governance: pip-install-first quickstart,
+  threat-to-mechanism table, forward roadmap.
+- `workflows/` curated from 7 packs to 6 (basic-calculator merged into
+  calculator) with a ranked pack index.
+- CLI help and package docstring use governance-harness positioning
+  everywhere; unused imports removed across src and tests.
+
 ## [0.1.0]
 
 First public release, published to PyPI as `airframe-harness`

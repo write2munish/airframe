@@ -81,7 +81,8 @@ def test_mcp_denied_calls_never_reach_server():
     ok = asyncio.run(session.call_tool("get_balance", {"account_id": "a"}))
     denied = asyncio.run(session.call_tool("delete_customer_record", {"id": "c"}))
     assert ok == {"ok": True}
-    assert denied["isError"] is True
+    # CallToolResult when mcp SDK installed, dict otherwise.
+    assert (denied["isError"] if isinstance(denied, dict) else denied.is_error)
     assert server.executed == ["get_balance"]
 
 
@@ -114,5 +115,5 @@ def test_mcp_unknown_names_do_not_grow_registry():
     )
     for i in range(50):
         result = asyncio.run(session.call_tool(f"unknown_{i}", {}))
-        assert result["isError"] is True
+        assert (result["isError"] if isinstance(result, dict) else result.is_error)
     assert len(session._harness.registry._tools) == 0

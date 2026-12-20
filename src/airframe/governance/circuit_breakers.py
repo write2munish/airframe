@@ -321,9 +321,15 @@ class HumanApprovalGate:
         self.sensitive_patterns = sensitive_patterns or self.DEFAULT_SENSITIVE_PATTERNS
 
     def requires_approval(self, command_or_action: str) -> bool:
-        """Check if an action matches sensitive patterns."""
+        """Check if an action matches sensitive patterns.
+
+        Underscores are normalised to spaces first: tool names are usually
+        snake_case (``delete_customer_record``), and ``\\bdelete\\b`` would
+        otherwise miss them because ``_`` is a word character.
+        """
+        normalised = command_or_action.replace("_", " ")
         for pattern in self.sensitive_patterns:
-            if re.search(pattern, command_or_action, flags=re.IGNORECASE):
+            if re.search(pattern, normalised, flags=re.IGNORECASE):
                 return True
         return False
 

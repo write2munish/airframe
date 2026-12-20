@@ -1,6 +1,6 @@
 # ✈️ Airframe
 
-> **The engineering chassis and operating system for reliable, long-horizon AI agents and swappable model engines.**
+> **The governance harness for AI agents: executable guards, atomic budget gating, approval gates and audit traces — outside the prompt, where the model cannot negotiate them away.**
 
 $$\text{Agent} = \text{Engine (Model)} + \text{Airframe (Harness)}$$
 
@@ -8,13 +8,41 @@ $$\text{Agent} = \text{Engine (Model)} + \text{Airframe (Harness)}$$
 [![CI](https://github.com/write2munish/airframe/actions/workflows/ci.yml/badge.svg)](https://github.com/write2munish/airframe/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
+Keep your framework and your model. Airframe is the chassis around them:
+tool allowlists, human-approval gates, hard spend ceilings reserved
+atomically before a call runs, and sensors that check outputs in code —
+not rules in a prompt the model can argue with.
+
+## ⚡ 60-second proof (0 API keys)
+
+```bash
+git clone https://github.com/write2munish/airframe.git
+cd airframe
+pip install -e .
+python examples/payments_agent_denial.py
+```
+
+A payments agent that may read a balance tries three things it must not
+do. Every denial happens in code, before execution:
+
+```text
+ALLOW  get_balance -> {'account_id': 'acct_42', 'balance_inr': 12500}
+DENY   refund_payment -> Disallowed tool 'refund_payment' invoked. Allowed: [...]
+DENY   delete_customer_record -> Operation rejected by human operator: ...
+DENY   budget reserve $25.00 -> Cost budget exceeded on pre-flight reserve: ...
+```
+
+That is the whole idea: **authorisation, limits and operability for
+agents, enforced like payments infrastructure** — because a limit the
+model can talk its way past is not a limit.
+
 ---
 
 ## Overview
 
 In aerospace engineering, an **airframe** is the complete structural aircraft—including aerodynamics, flight controls, avionics, sensors, and structural safety barriers—built to operate independently of any specific propulsion unit. An airframe can mount a Pratt & Whitney, Rolls-Royce, or GE engine without changing the cockpit controls or safety tolerances.
 
-**Airframe** brings this exact paradigm to AI engineering. Beyond single-model evaluation, Airframe acts as an **Agent Operating System** designed for:
+**Airframe** brings this exact paradigm to AI engineering. Beyond single-model evaluation, Airframe acts as a **governance harness** designed for:
 * **Swappable Model Engines**: Decoupled adapters for Google Gemini, Anthropic Claude, OpenAI, and local OSS models (Ollama, vLLM).
 * **Executable Guards Over Prose Rules**: Programmatic Pydantic v2 schema enforcement and automated self-repair loops.
 * **Guides Before, Sensors After**: Multi-tier sensor pipeline (Tier 1 deterministic, Tier 2 semantic, Tier 3 LLM judge) with fast-fail short-circuiting to save token costs.
@@ -209,6 +237,8 @@ airframe init workflow customer-support
 airframe/
 ├── .github/workflows/ci.yml          # Required CI workflow (pytest + ruff)
 ├── CONTRIBUTING.md                   # Local checks, commit policy, correctness gates
+├── examples/
+│   └── payments_agent_denial.py      # Flagship 0-key demo: 1 allow, 3 denials
 ├── README.md                         # Project overview and quickstart
 ├── pyproject.toml                    # Package metadata and dependencies
 ├── docs/

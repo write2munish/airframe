@@ -44,7 +44,16 @@ _CURRENT_SPAN_ID: ContextVar[str | None] = ContextVar("airframe_current_span_id"
 
 
 def _try_get_otel_tracer() -> Any:
-    """Optional bridge to OpenTelemetry if opentelemetry-api is installed."""
+    """Optional OpenTelemetry bridge, opt-in only.
+
+    Activates only when AIRFRAME_OTEL=1 or OTEL_EXPORTER_OTLP_ENDPOINT is
+    set. Merely having opentelemetry installed (common in dev envs) must
+    not make Airframe export spans to a default localhost collector.
+    """
+    if os.environ.get("AIRFRAME_OTEL") != "1" and not os.environ.get(
+        "OTEL_EXPORTER_OTLP_ENDPOINT"
+    ):
+        return None
     try:
         from opentelemetry import trace as otel_trace  # type: ignore[import-not-found]
         return otel_trace.get_tracer("airframe")

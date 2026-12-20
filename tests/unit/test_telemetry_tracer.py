@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 from pathlib import Path
 
 import pytest
@@ -117,3 +118,47 @@ def test_otel_bridge_is_opt_in(monkeypatch):
     monkeypatch.delenv("AIRFRAME_OTEL", raising=False)
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
     assert _try_get_otel_tracer() is None
+
+
+def test_otel_bridge_without_dependency(monkeypatch, tmp_path: Path) -> None:
+    """Enabling the bridge without its optional dependency keeps JSONL working."""
+    original_import = builtins.__import__
+
+    def without_otel(name, *args, **kwargs):
+        if name == "opentelemetry":
+            raise ImportError("opentelemetry is not installed")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setenv("AIRFRAME_OTEL", "1")
+    monkeypatch.setattr(builtins, "__import__", without_otel)
+    tracer = AirframeTracer(trace_dir=tmp_path)
+    with tracer.start_span("offline"):
+        pass
+    assert [span.name for span in load_trace(tracer.trace_file)] == ["offline"]
+
+
+def test_otel_bridge_exports_nested_spans(monkeypatch, tmp_path: Path) -> None:
+    """An opted-in bridge mirrors spans to the application's OTel provider."""
+    otel_trace = pytest.importorskip("opentelemetry.trace")
+    sdk = pytest.importorskip("opentelemetry.sdk.trace")
+    exporter_module = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+    export = pytest.importorskip("opentelemetry.sdk.trace.export")
+
+    provider = sdk.TracerProvider()
+    exporter = exporter_module.InMemorySpanExporter()
+    provider.add_span_processor(export.SimpleSpanProcessor(exporter))
+    monkeypatch.setenv("AIRFRAME_OTEL", "1")
+    monkeypatch.setattr(otel_trace, "get_tracer", lambda name: provider.get_tracer(name))
+    tracer = AirframeTracer(trace_dir=tmp_path)
+    try:
+        with tracer.start_span("parent", kind="root"):
+            with tracer.start_span("child", kind="tool", attributes={"tool": "lookup"}):
+                pass
+        spans = {span.name: span for span in exporter.get_finished_spans()}
+        assert set(spans) == {"parent", "child"}
+        assert spans["child"].parent.span_id == spans["parent"].context.span_id
+        assert spans["child"].attributes["airframe.kind"] == "tool"
+        assert spans["child"].attributes["tool"] == "lookup"
+        assert len(load_trace(tracer.trace_file)) == 2
+    finally:
+        provider.shutdown()

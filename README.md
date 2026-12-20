@@ -89,7 +89,7 @@ airframe run workflows/patch-verifier -i "Write solve(x: int) -> int" --mock --t
 airframe trace
 ```
 
-Full tour: [docs/SHOWCASE.md](docs/SHOWCASE.md) · pack index: [workflows/README.md](workflows/README.md)
+Pack index: [workflows/README.md](workflows/README.md)
 
 ### 3. Run live (optional)
 
@@ -183,14 +183,24 @@ airframe test workflows/my-task --mock
 airframe compare workflows/my-task --baseline gemini-2.0-flash --candidate claude-3-5-sonnet --mock
 ```
 
-Step-by-step: [docs/WRITING_WORKFLOWS.md](docs/WRITING_WORKFLOWS.md) ·
-CLI tour: [docs/SHOWCASE.md](docs/SHOWCASE.md)
+Step-by-step: [docs/WRITING_WORKFLOWS.md](docs/WRITING_WORKFLOWS.md)
+
+### CLI tour
+
+```bash
+airframe demo                                   # flagship denial proof, 0 keys
+airframe run workflows/patch-verifier -i "Write solve(x: int) -> int" --mock --trace
+airframe run workflows/code-auditor-swarm -i "Audit login.py for SQL injection" --mock --trace
+airframe trace                                  # latest audit trace tree (--json for CI)
+airframe test workflows/pr-reviewer --mock      # semantic assertions + sensors, offline
+airframe compare workflows/pr-reviewer --baseline gemini-2.0-flash --candidate claude-3-5-sonnet --mock
+python3 workflows/java-jwt-triage/evolve.py     # regression-gated playbook evolution, 6 real bugs
+```
 
 ---
 
 ## Documentation
 
-* **[docs/SHOWCASE.md](docs/SHOWCASE.md)**: 5-minute developer quickstart and CLI workflow showcase guide.
 * **[docs/WRITING_WORKFLOWS.md](docs/WRITING_WORKFLOWS.md)**: Step-by-step guide to creating `--light` and multi-agent Workflow Packs.
 * **[docs/EXTENDING.md](docs/EXTENDING.md)**: Guide to extending adapters, tools, sensors, workspaces, topologies, traces, and self-improving loops.
 * **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**: Core architectural principles, FR-1..FR-15 verification matrix, and NFRs.

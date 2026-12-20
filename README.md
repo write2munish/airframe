@@ -2,17 +2,19 @@
 
 > **The governance harness for AI agents: executable guards, atomic budget gating, approval gates and audit traces — outside the prompt, where the model cannot negotiate them away.**
 
-$$\text{Agent} = \text{Engine (Model)} + \text{Airframe (Harness)}$$
-
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![CI](https://github.com/write2munish/airframe/actions/workflows/ci.yml/badge.svg)](https://github.com/write2munish/airframe/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/airframe-harness.svg)](https://pypi.org/project/airframe-harness/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Keep your framework and your model — LangGraph included. Airframe is the governance layer around them:
-tool allowlists, human-approval gates, hard spend ceilings reserved
-atomically before a call runs, and sensors that check outputs in code —
-not rules in a prompt the model can argue with.
+Keep your framework and your model — LangGraph included. Airframe is the
+governance layer around them: tool allowlists, human-approval gates, hard
+spend ceilings reserved atomically before a call runs, and sensors that
+check outputs in code — not rules in a prompt the model can argue with.
+
+In aerospace, an **airframe** is the structure around the engine —
+controls, sensors and safety barriers that hold whichever engine you
+mount. Same idea, for agents.
 
 ## ⚡ 60-second proof (0 API keys)
 
@@ -35,80 +37,24 @@ That is the whole idea: **authorisation, limits and operability for
 agents, enforced like payments infrastructure** — because a limit the
 model can talk its way past is not a limit.
 
-### What governance means here
+## What governance means here
 
 | Threat | Mechanism, in code |
 | :--- | :--- |
 | Agent calls a tool it was never granted | **Tool allowlist** — non-allowlisted calls denied before execution |
 | Agent does something destructive | **Human-approval gate** — destructive tools pause for a person, snake_case names included |
-| Agent burns budget in a retry loop | **Atomic budget gating** — reserve before the call, reconcile after, refund on failure (ADR 0002) |
+| Agent burns budget in a retry loop | **Atomic budget gating** — reserve before the call, reconcile after, refund on failure ([ADR 0002](docs/adr/0002-budget-concurrency-model.md)) |
 | Agent output violates the contract | **Executable guards + sensors** — deterministic, semantic and LLM-judge tiers with fast-fail |
+| PII leaks into prompts, logs or traces | **Presidio PII sensor** — redacts before use, audits entity types only (`airframe-harness[pii]`) |
 | Nobody can reconstruct what happened | **Audit traces** — every turn, tool call and denial in a trace tree |
-| PII leaks into prompts, logs or traces | **Presidio PII sensor** — redacts before use, audits entity types only (`pip install airframe-harness[pii]`) |
 
----
+## 🚀 Use it
 
-## Overview
-
-In aerospace, an **airframe** is the structure around the engine —
-controls, sensors and safety barriers that hold whichever engine you
-mount. Airframe is that structure for agents: keep your framework and
-model, mount governance around them.
-
-- **Governance first**: allowlists, approval gates, atomic budget gating, audit traces (table above)
-- **Executable guards + sensors**: Pydantic contracts and deterministic/semantic/LLM-judge checks with self-repair, not prose rules
-- **Framework-neutral**: plain callables, LangGraph tools today (`airframe.integrations.langgraph`), MCP next
-- **Slim core**: governance, tools, sensors, telemetry, guards — the former agent runtime (packs, topologies, isolation) is archived on the `archive/runtime-v0.1` branch
-
----
-
-## ⚡ Installation & Quickstart
-
-### 1. Install
-
-```bash
-pip install airframe-harness
-airframe --version
-```
-
-Python 3.10+. No API keys needed for the demo below.
-
-### 2. See governance deny, in 60 seconds (0 API keys)
-
-```bash
-airframe demo
-```
-
-Source: [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py) (same logic, readable).
-
-### 3. Mount it on your stack
-
-Plain callables via `ToolRunner`, or LangGraph tools via
-`airframe.integrations.langgraph.govern_tools` — see the code example below.
-Optional extras: `airframe-harness[pii]` (Presidio redaction),
-`airframe-harness[langgraph]`.
-
-### Developing Airframe itself
-
-```bash
-git clone https://github.com/write2munish/airframe.git
-cd airframe
-pip install -e ".[dev]"   # or: uv pip install -e ".[dev]"
-PYTHONPATH=src pytest tests/unit -v
-ruff check --select E9 src tests
-```
-
----
-
-## 🚀 30-Second Code Example
-
-Governance in code, no API key — an allowlisted tool runs, a
-non-allowlisted tool is denied before execution, and an over-ceiling
-budget reservation raises:
+Python 3.10+. Plain callables, governed:
 
 ```python
 import asyncio
-from airframe import BudgetTracker, HumanApprovalGate, ToolRegistry, ToolRunner
+from airframe import BudgetExceededError, BudgetTracker, HumanApprovalGate, ToolRegistry, ToolRunner
 
 def get_balance(account_id: str) -> dict:
     """Read an account balance."""
@@ -130,17 +76,16 @@ async def main():
     print(await runner.execute("refund_payment",
                                {"account_id": "acct_42", "amount_inr": 99999}))
     # DENY: success=False, "Disallowed tool 'refund_payment' invoked"
-    BudgetTracker(max_cost_usd=1.00).reserve(estimated_cost_usd=25.00)
-    # raises BudgetExceededError before any spend
+    try:
+        BudgetTracker(max_cost_usd=1.00).reserve(estimated_cost_usd=25.00)
+    except BudgetExceededError:
+        print("DENY: budget ceiling, before any spend")
 
 asyncio.run(main())
 ```
 
-Mount it on LangGraph tools you already have:
-
-```bash
-pip install 'airframe-harness[langgraph]'
-```
+Or mount it on LangGraph tools you already have
+(`pip install 'airframe-harness[langgraph]'`):
 
 ```python
 from airframe.integrations.langgraph import govern_tools
@@ -153,30 +98,20 @@ tools = govern_tools(
 # hand `tools` to ToolNode / bind_tools as usual
 ```
 
-Runnable: [`examples/langgraph_governance.py`](examples/langgraph_governance.py), [`examples/pii_redaction.py`](examples/pii_redaction.py), [`examples/sensors_and_guards.py`](examples/sensors_and_guards.py), [`examples/budget_and_traces.py`](examples/budget_and_traces.py).
+Optional extras: `airframe-harness[pii]` (Presidio redaction),
+`airframe-harness[langgraph]`.
 
-Full version with the human-approval denial:
-[`examples/payments_agent_denial.py`](examples/payments_agent_denial.py).
+## Examples
 
----
+Every capability has a runnable example, 0 API keys unless noted:
 
-## 🗺️ Roadmap
-
-Shipped in v0.1.0: executable guards, atomic budget gating, approval
-gates, audit traces, LangGraph mounting, PII redaction. Next, in order:
-
-1. **MCP governance** — wrap MCP tool calls in the same
-   allowlist / budget / approval / audit path
-2. **More framework adapters** — LangGraph shipped (`airframe.integrations.langgraph`);
-   OpenAI Agents SDK next
-3. **Durable approval gate** — pause, persist, resume after a human decides
-4. **Prompt-injection sensor** (PII redaction shipped: `PresidioPIISensor`, `airframe-harness[pii]`)
-5. **OpenTelemetry packaging** — the optional bridge exists; ship it as an installable extra with docs
-
-Honest limits today: budget gating is in-process (ADR 0002); there is no
-MCP client/server yet. Starter issues track each item.
-
----
+| Example | Shows |
+| :--- | :--- |
+| [`payments_agent_denial.py`](examples/payments_agent_denial.py) | Allowlist, approval and budget denials |
+| [`langgraph_governance.py`](examples/langgraph_governance.py) | Governance mounted on LangGraph tools |
+| [`pii_redaction.py`](examples/pii_redaction.py) | PII redaction/block (`[pii]` extra + spaCy model) |
+| [`sensors_and_guards.py`](examples/sensors_and_guards.py) | Sensor tiers, custom sensor, payload guards |
+| [`budget_and_traces.py`](examples/budget_and_traces.py) | Budget lifecycle + audit traces |
 
 ## CLI
 
@@ -186,11 +121,40 @@ airframe info        # version and governance surface
 airframe trace       # latest audit trace tree (--json for CI)
 ```
 
----
-
 ## Documentation
 
-* **[docs/API.md](docs/API.md)**: API reference — tools, budget, sensors, PII, guards, LangGraph, telemetry.
-* **[docs/adr/0002-budget-concurrency-model.md](docs/adr/0002-budget-concurrency-model.md)**: ADR 0002: Budget Gate Concurrency Model — in-process atomic reservation.
-* **Examples**: [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py), [`examples/langgraph_governance.py`](examples/langgraph_governance.py), [`examples/pii_redaction.py`](examples/pii_redaction.py), [`examples/sensors_and_guards.py`](examples/sensors_and_guards.py), [`examples/budget_and_traces.py`](examples/budget_and_traces.py)
-* **Archived runtime**: workflow packs, topologies and isolation from v0.1 live on the `archive/runtime-v0.1` branch.
+- **[API reference](docs/API.md)** — tools, budget, sensors, PII, guards, LangGraph, telemetry
+- **[ADR 0002](docs/adr/0002-budget-concurrency-model.md)** — budget gate concurrency model
+
+## Roadmap
+
+Shipped: executable guards, atomic budget gating, approval gates, audit
+traces, LangGraph mounting, PII redaction. Next, in order:
+
+1. **MCP governance** — wrap MCP tool calls in the same allowlist / budget / approval / audit path
+2. **OpenAI Agents SDK adapter** — LangGraph shipped; this is next
+3. **Durable approval gate** — pause, persist, resume after a human decides
+4. **Prompt-injection sensor**
+5. **OpenTelemetry packaging** — ship the optional bridge as an installable extra
+
+Honest limits today: budget gating is in-process (ADR 0002); there is no
+MCP client/server yet. Starter issues track each item.
+
+## Developing
+
+```bash
+git clone https://github.com/write2munish/airframe.git
+cd airframe
+pip install -e ".[dev,langgraph,pii]"
+python -m spacy download en_core_web_sm   # PII tests/example only
+pytest tests/unit -v
+ruff check --select E4,E7,E9,F,I src tests examples
+```
+
+The former agent runtime (workflow packs, topologies, isolation) is
+archived on the `archive/runtime-v0.1` branch; main is the governance
+core only.
+
+## License
+
+MIT

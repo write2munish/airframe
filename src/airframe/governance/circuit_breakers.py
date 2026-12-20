@@ -89,12 +89,8 @@ class BudgetTracker:
         max_cost_usd: float | None = None,
         budget: Budget | None = None,
     ) -> None:
-        if budget is not None:
-            self.max_tokens = budget.max_tokens
-            self.max_cost_usd = budget.max_cost_usd
-        else:
-            self.max_tokens = max_tokens
-            self.max_cost_usd = max_cost_usd
+        self.max_tokens: int | None = budget.max_tokens if budget else max_tokens
+        self.max_cost_usd: float | None = budget.max_cost_usd if budget else max_cost_usd
 
         self._lock = threading.Lock()
         self.total_input_tokens = 0

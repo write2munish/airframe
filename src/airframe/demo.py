@@ -14,6 +14,7 @@ from airframe.governance import (
     BudgetTracker,
     HumanApprovalGate,
 )
+from airframe.telemetry import AirframeTracer
 from airframe.tools import ToolRegistry, ToolRunner
 
 
@@ -41,6 +42,7 @@ async def run_demo() -> list[str]:
 
     runner = ToolRunner(
         registry=registry,
+        tracer=AirframeTracer(),
         allowed_tools=["get_balance", "delete_customer_record"],
         approval_gate=HumanApprovalGate(),
         approval_callback=lambda _action: False,  # the human says no

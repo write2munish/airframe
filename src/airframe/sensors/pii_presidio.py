@@ -113,7 +113,7 @@ class PresidioPIISensor(Sensor):
             )
             if entity not in self.entities:
                 self.entities.append(entity)
-        self._anonymizer = AnonymizerEngine()
+        self._anonymizer = AnonymizerEngine()  # type: ignore[no-untyped-call]
 
     @property
     def name(self) -> str:
@@ -134,7 +134,9 @@ class PresidioPIISensor(Sensor):
         counts = dict(Counter(r.entity_type for r in results))
         if not results:
             return text, counts
-        redacted = self._anonymizer.anonymize(text=text, analyzer_results=results).text
+        redacted = self._anonymizer.anonymize(
+            text=text, analyzer_results=results  # type: ignore[arg-type]
+        ).text
         return redacted, counts
 
     async def evaluate(self, candidate: Any, context: dict[str, Any] | None = None) -> SensorResult:

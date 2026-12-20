@@ -5,7 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from pydantic import BaseModel
 
@@ -16,6 +16,9 @@ from airframe.governance.circuit_breakers import (
 )
 from airframe.sensors.tier2_semantic import ToolCallValidatorSensor
 from airframe.tools.registry import ToolNotFoundError, ToolRegistry
+
+if TYPE_CHECKING:
+    from airframe.telemetry import AirframeTracer
 
 
 class ToolExecutionResult(BaseModel):
@@ -38,12 +41,14 @@ class ToolRunner:
         approval_gate: HumanApprovalGate | None = None,
         stall_detector: StallDetector | None = None,
         approval_callback: Callable[[str], bool] | None = None,
+        tracer: AirframeTracer | None = None,
     ) -> None:
         self.registry = registry
         self.allowed_tools = allowed_tools
         self.approval_gate = approval_gate or HumanApprovalGate()
         self.stall_detector = stall_detector
         self.approval_callback = approval_callback
+        self.tracer = tracer
 
     async def execute(
         self,
@@ -51,7 +56,33 @@ class ToolRunner:
         arguments: dict[str, Any] | None = None,
         allowed_tools: list[str] | None = None,
     ) -> ToolExecutionResult:
-        """Validate, govern, and execute a registered tool."""
+        """Validate, govern, and execute a registered tool.
+
+        Every outcome — ALLOW, DENY, approval rejection, error — is
+        recorded as an audit span when a tracer is configured.
+        """
+        if self.tracer is None:
+            return await self._execute(tool_name, arguments, allowed_tools)
+        with self.tracer.start_span(
+            f"tool:{tool_name}", kind="tool", attributes={"tool": tool_name}
+        ) as span:
+            try:
+                result = await self._execute(tool_name, arguments, allowed_tools)
+            except ApprovalRejectedError as err:
+                span.set_attribute("decision", "DENY")
+                span.set_attribute("reason", str(err))
+                raise
+            span.set_attribute("decision", "ALLOW" if result.success else "DENY")
+            if result.error:
+                span.set_attribute("reason", result.error)
+            return result
+
+    async def _execute(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        allowed_tools: list[str] | None = None,
+    ) -> ToolExecutionResult:
         args = dict(arguments or {})
         effective_allowed = allowed_tools if allowed_tools is not None else self.allowed_tools
 

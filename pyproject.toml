@@ -14,11 +14,15 @@ authors = [
 ]
 keywords = [
     "ai-agents",
-    "harness-engineering",
-    "llm-evaluation",
-    "model-agnostic",
+    "agent-governance",
+    "guardrails",
+    "human-in-the-loop",
+    "budget-gating",
+    "audit-trail",
+    "pii-redaction",
+    "langgraph",
+    "mcp",
     "pydantic",
-    "orchestration",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",

@@ -9,7 +9,7 @@ $$\text{Agent} = \text{Engine (Model)} + \text{Airframe (Harness)}$$
 [![PyPI](https://img.shields.io/pypi/v/airframe-harness.svg)](https://pypi.org/project/airframe-harness/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Keep your framework and your model. Airframe is the chassis around them:
+Keep your framework and your model — LangGraph included. Airframe is the governance layer around them:
 tool allowlists, human-approval gates, hard spend ceilings reserved
 atomically before a call runs, and sensors that check outputs in code —
 not rules in a prompt the model can argue with.
@@ -58,8 +58,7 @@ model, mount governance around them.
 - **Governance first**: allowlists, approval gates, atomic budget gating, audit traces (table above)
 - **Executable guards + sensors**: Pydantic contracts and deterministic/semantic/LLM-judge checks with self-repair, not prose rules
 - **Swappable engines**: Gemini, Claude, OpenAI-compatible, Ollama/vLLM adapters
-- **Isolation + long horizon**: git-worktree workspaces, crash-safe externalized state, multi-agent topologies
-- **Workflow packs**: self-contained use cases under [`workflows/`](workflows/README.md)
+- **Optional runtime**: workflow packs, topologies, worktree isolation and long-horizon state ship as proof surface under [`workflows/`](workflows/README.md) — not required to use the governance layer on your own stack
 
 ---
 
@@ -150,6 +149,23 @@ async def main():
 asyncio.run(main())
 ```
 
+Mount it on LangGraph tools you already have:
+
+```bash
+pip install 'airframe-harness[langgraph]'
+```
+
+```python
+from airframe.integrations.langgraph import govern_tools
+
+tools = govern_tools(
+    [get_balance, refund_payment],          # your LangChain tools
+    allowed_tools=["get_balance"],          # refund is denied before execution
+    approval_callback=lambda action: False, # human says no to destructive tools
+)
+# hand `tools` to ToolNode / bind_tools as usual
+```
+
 Full version with the human-approval denial:
 [`examples/payments_agent_denial.py`](examples/payments_agent_denial.py).
 
@@ -162,8 +178,8 @@ gates, audit traces, swappable engines, workflow packs. Next, in order:
 
 1. **MCP governance** — wrap MCP tool calls in the same
    allowlist / budget / approval / audit path
-2. **Framework adapters** — LangGraph and OpenAI Agents SDK, so Airframe
-   mounts on the framework you already use
+2. **More framework adapters** — LangGraph shipped (`airframe.integrations.langgraph`);
+   OpenAI Agents SDK next
 3. **Durable approval gate** — pause, persist, resume after a human decides
 4. **Prompt-injection sensor** (PII redaction shipped: `PresidioPIISensor`, `airframe-harness[pii]`)
 5. **OpenTelemetry packaging** — the optional bridge exists; ship it as an installable extra with docs

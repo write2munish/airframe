@@ -53,7 +53,7 @@ class GovernedMCPSession:
                 from mcp.types import CallToolResult, TextContent
 
                 return CallToolResult(
-                    isError=True, content=[TextContent(type="text", text=text)]
+                    is_error=True, content=[TextContent(type="text", text=text)]
                 )
             except ImportError:
                 return {"isError": True,

@@ -56,7 +56,8 @@ def _try_get_otel_tracer() -> Any:
         return None
     try:
         from opentelemetry import trace as otel_trace
-        return otel_trace.get_tracer("airframe")
+        get_tracer = getattr(otel_trace, "get_tracer", None)
+        return get_tracer("airframe") if get_tracer else None
     except Exception:
         return None
 

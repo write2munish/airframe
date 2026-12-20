@@ -52,7 +52,7 @@ from airframe.workflows.loader import (
 
 app = typer.Typer(
     name="airframe",
-    help="Airframe: The engineering chassis and operating system for AI agents and swappable models.",
+    help="Airframe: the governance harness for AI agents.",
     add_completion=False,
 )
 init_app = typer.Typer(help="Scaffold new Airframe components.")
@@ -429,14 +429,22 @@ def main(
         is_eager=True,
     ),
 ) -> None:
-    """Airframe Agent Operating System & Harness Engineering CLI."""
+    """Airframe: the governance harness for AI agents."""
     pass
+
+
+@app.command()
+def demo() -> None:
+    """Run the flagship governance demo: 1 allow, 3 denials, 0 API keys."""
+    from airframe.demo import main as demo_main
+
+    demo_main()
 
 
 @app.command()
 def info() -> None:
     """Display system status and registered engine adapters."""
-    console.print("[bold cyan]✈️  Airframe Agent Operating System[/bold cyan]")
+    console.print("[bold cyan]✈️  Airframe — governance harness for AI agents[/bold cyan]")
     console.print(f"Version: [green]{airframe.__version__}[/green]")
     console.print("\n[bold]Supported Providers:[/bold]")
     console.print("  • [cyan]gemini[/cyan] (Google Gemini 2.0 / 1.5)")

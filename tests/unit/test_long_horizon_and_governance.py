@@ -158,7 +158,7 @@ def test_human_approval_gate():
 
 def test_disk_state_crash_safety_and_backup_recovery(tmp_path: Path):
     """Test DiskStateManager survives corruptions and automatically recovers from .bak."""
-    from airframe.state import CorruptedStateError, atomic_write_text
+    from airframe.state import CorruptedStateError
 
     state_dir = tmp_path / "crash_test_state"
     manager = DiskStateManager(workspace_dir=state_dir)

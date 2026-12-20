@@ -3,7 +3,7 @@
 import asyncio
 import json
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from airframe.adapters.base import ModelAdapter, ModelResponse
 from airframe.guards import ExecutableGuard, GuardViolationError, PayloadBounds

@@ -1,7 +1,6 @@
 """Unit tests for multi-agent orchestration, async IPC, and cancellation cascades."""
 
 import asyncio
-import pytest
 
 from airframe.ipc import AgentMessage, AgentState, EventBus, LifecycleManager
 from airframe.isolation.context import CompressedHandoff

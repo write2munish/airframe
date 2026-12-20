@@ -1,0 +1,163 @@
+"""PII redaction sensor built on Microsoft Presidio (optional extra).
+
+Install with ``pip install airframe-harness[pii]``. Presidio is imported
+lazily so the core package stays light; constructing this sensor without
+the extra raises an actionable ImportError.
+
+Governance contract: PII is redacted before it reaches a prompt, log or
+trace, and diagnostics record entity types and counts only — never the
+original values. The audit trail proves redaction happened without
+storing what was redacted.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from typing import Any
+
+from airframe.sensors.base import Sensor, SensorResult
+
+DEFAULT_ENTITIES = [
+    "PERSON",
+    "EMAIL_ADDRESS",
+    "PHONE_NUMBER",
+    "CREDIT_CARD",
+    "IBAN_CODE",
+    "IN_AADHAAR",
+    "IN_PAN",
+    "IP_ADDRESS",
+    "URL",
+]
+
+_INSTALL_HINT = (
+    "PresidioPIISensor requires the optional PII extra: "
+    "pip install 'airframe-harness[pii]' "
+    "(presidio-analyzer + presidio-anonymizer + a spaCy model, "
+    "e.g. python -m spacy download en_core_web_sm)"
+)
+
+
+class PresidioPIISensor(Sensor):
+    """Detect and redact PII in candidate text using Presidio.
+
+    Args:
+        entities: Presidio entity types to detect. Defaults to a
+            payments-relevant set including Indian identifiers.
+        mode: ``"redact"`` passes with ``redacted_text`` in diagnostics;
+            ``"block"`` fails the sensor when any PII is found.
+        score_threshold: Minimum Presidio confidence (0-1).
+        custom_patterns: ``{entity_type: regex}`` for identifiers only
+            your organisation knows (account IDs, customer IDs).
+        language: Presidio language code.
+        spacy_model: spaCy model for NER recognizers. The small model
+            keeps installs light; use ``en_core_web_lg`` for best recall.
+        name: Sensor name.
+    """
+
+    def __init__(
+        self,
+        entities: list[str] | None = None,
+        mode: str = "redact",
+        score_threshold: float = 0.5,
+        custom_patterns: dict[str, str] | None = None,
+        language: str = "en",
+        spacy_model: str = "en_core_web_sm",
+        name: str = "presidio_pii",
+    ) -> None:
+        if mode not in ("redact", "block"):
+            raise ValueError(f"mode must be 'redact' or 'block', got {mode!r}")
+        try:
+            from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
+            from presidio_analyzer.nlp_engine import NlpEngineProvider
+            from presidio_anonymizer import AnonymizerEngine
+        except ImportError as exc:
+            raise ImportError(_INSTALL_HINT) from exc
+
+        self._name = name
+        self.entities = entities or list(DEFAULT_ENTITIES)
+        self.mode = mode
+        self.score_threshold = score_threshold
+        self.language = language
+
+        provider = NlpEngineProvider(
+            nlp_configuration={
+                "nlp_engine_name": "spacy",
+                "models": [{"lang_code": language, "model_name": spacy_model}],
+            }
+        )
+        self._analyzer = AnalyzerEngine(
+            nlp_engine=provider.create_engine(),
+            supported_languages=[language],
+        )
+        # India recognizers ship with Presidio but are not in the default
+        # registry; register them explicitly (payments-relevant IDs).
+        try:
+            from presidio_analyzer.predefined_recognizers import (
+                InAadhaarRecognizer,
+                InPanRecognizer,
+            )
+
+            self._analyzer.registry.add_recognizer(InAadhaarRecognizer())
+            self._analyzer.registry.add_recognizer(InPanRecognizer())
+        except ImportError:
+            pass
+        for entity, regex in (custom_patterns or {}).items():
+            self._analyzer.registry.add_recognizer(
+                PatternRecognizer(
+                    supported_entity=entity,
+                    patterns=[Pattern(name=f"{entity.lower()}_pattern", regex=regex, score=0.9)],
+                )
+            )
+            if entity not in self.entities:
+                self.entities.append(entity)
+        self._anonymizer = AnonymizerEngine()
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def tier(self) -> int:
+        return 1
+
+    def redact(self, text: str) -> tuple[str, dict[str, int]]:
+        """Return (redacted_text, {entity_type: count}). Originals never returned."""
+        results = self._analyzer.analyze(
+            text=text,
+            language=self.language,
+            entities=self.entities,
+            score_threshold=self.score_threshold,
+        )
+        counts = dict(Counter(r.entity_type for r in results))
+        if not results:
+            return text, counts
+        redacted = self._anonymizer.anonymize(text=text, analyzer_results=results).text
+        return redacted, counts
+
+    async def evaluate(self, candidate: Any, context: dict[str, Any] | None = None) -> SensorResult:
+        text = candidate if isinstance(candidate, str) else str(candidate)
+        redacted, counts = self.redact(text)
+        total = sum(counts.values())
+        if total == 0:
+            return SensorResult(
+                sensor_name=self.name,
+                tier=self.tier,
+                passed=True,
+                message="No PII detected.",
+                diagnostics={"entity_counts": {}, "redacted_text": text},
+            )
+        if self.mode == "block":
+            return SensorResult(
+                sensor_name=self.name,
+                tier=self.tier,
+                passed=False,
+                message=f"PII detected and blocked: {counts}.",
+                diagnostics={"entity_counts": counts},
+            )
+        return SensorResult(
+            sensor_name=self.name,
+            tier=self.tier,
+            passed=True,
+            message=f"PII redacted before use: {counts}.",
+            diagnostics={"entity_counts": counts, "redacted_text": redacted},
+        )

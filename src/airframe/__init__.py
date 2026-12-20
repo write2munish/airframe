@@ -1,3 +1,3 @@
-"""Airframe: The engineering chassis and operating system for AI agents and swappable models."""
+"""Airframe: the governance harness for AI agents."""
 
 __version__ = "0.1.0"

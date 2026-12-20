@@ -10,13 +10,10 @@ from typing import Any
 
 import pytest
 import yaml
-from pydantic import BaseModel
 
 from airframe.adapters.base import ModelAdapter, ModelResponse, UsageMetadata
 from airframe.governance.circuit_breakers import (
-    Budget,
     BudgetExceededError,
-    GovernanceError,
     RecursionDepthExceededError,
     StallDetectedError,
 )

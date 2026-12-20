@@ -1,6 +1,62 @@
+import ast
+import operator
 """Authorized mathematical calculation tools for single-tool calculator."""
 
 from typing import Any
+
+
+# Whitelisted operators for safe expression evaluation
+_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.Mod: operator.mod,
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+}
+
+
+def _safe_eval(node: ast.AST) -> float:
+    """Recursively evaluate an AST expression safely without arbitrary code execution."""
+    if isinstance(node, ast.Expression):
+        return _safe_eval(node.body)
+    elif isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    elif isinstance(node, ast.BinOp):
+        op_type = type(node.op)
+        if op_type not in _OPERATORS:
+            raise ValueError(f"Unsupported operator: {op_type.__name__}")
+        left = _safe_eval(node.left)
+        right = _safe_eval(node.right)
+        return float(_OPERATORS[op_type](left, right))
+    elif isinstance(node, ast.UnaryOp):
+        op_type = type(node.op)
+        if op_type not in _OPERATORS:
+            raise ValueError(f"Unsupported unary operator: {op_type.__name__}")
+        return float(_OPERATORS[op_type](_safe_eval(node.operand)))
+    else:
+        raise ValueError(f"Unsupported AST node: {type(node).__name__}")
+
+
+def calculate(expression: str) -> dict[str, Any]:
+    """Safely evaluate an arithmetic expression (e.g. '(450 * 12) + (1800 / 4)').
+
+    Args:
+        expression: Mathematical expression string.
+
+    Returns:
+        Dict with expression, evaluated numeric result, and status.
+    """
+    clean_expr = expression.strip().replace("×", "*").replace("÷", "/")
+    parsed = ast.parse(clean_expr, mode="eval")
+    result = _safe_eval(parsed)
+    return {
+        "expression": clean_expr,
+        "result": round(result, 4),
+        "status": "SUCCESS",
+    }
 
 
 def calculate_compound_interest(

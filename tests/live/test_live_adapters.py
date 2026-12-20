@@ -58,7 +58,7 @@ def test_live_gemini_contract_and_tool_loop(tmp_path: Path) -> None:
     assert out.status
     assert resp.usage.total_tokens > 0
 
-    pack = load_workflow(Path("workflows/basic-calculator"))
+    pack = load_workflow(Path("workflows/calculator"))
     runner = WorkflowRunner(tracer=AirframeTracer(trace_dir=tmp_path / "traces"))
     res = asyncio.run(runner.run(pack, "Calculate compound interest on 10000 at 5% for 3 years.", adapter))
     assert abs(float(res.output["result"]) - 11576.25) <= 1.0
@@ -82,7 +82,7 @@ def test_live_anthropic_contract_and_tool_loop(tmp_path: Path) -> None:
     assert out.status
     assert resp.usage.total_tokens > 0
 
-    pack = load_workflow(Path("workflows/basic-calculator"))
+    pack = load_workflow(Path("workflows/calculator"))
     runner = WorkflowRunner(tracer=AirframeTracer(trace_dir=tmp_path / "traces"))
     res = asyncio.run(runner.run(pack, "Calculate 450 * 12.", adapter))
     assert abs(float(res.output["result"]) - 5400.0) <= 1.0
@@ -106,7 +106,7 @@ def test_live_openai_contract_and_tool_loop(tmp_path: Path) -> None:
     assert out.status
     assert resp.usage.total_tokens > 0
 
-    pack = load_workflow(Path("workflows/basic-calculator"))
+    pack = load_workflow(Path("workflows/calculator"))
     runner = WorkflowRunner(tracer=AirframeTracer(trace_dir=tmp_path / "traces"))
     res = asyncio.run(runner.run(pack, "Calculate 450 * 12.", adapter))
     assert abs(float(res.output["result"]) - 5400.0) <= 1.0

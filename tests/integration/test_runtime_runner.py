@@ -90,9 +90,9 @@ def _decision_resp(decision: AgentStepDecision, tokens: int = 100, cost: float =
     )
 
 
-def test_multiturn_react_tool_loop_basic_calculator(tmp_path: Path) -> None:
-    """Verify WorkflowRunner executes ReAct tool call against workflows/basic-calculator/tools.py and traces spans."""
-    pack = load_workflow(Path("workflows/basic-calculator"))
+def test_multiturn_react_tool_loop_calculator(tmp_path: Path) -> None:
+    """Verify WorkflowRunner executes ReAct tool call against workflows/calculator/tools.py and traces spans."""
+    pack = load_workflow(Path("workflows/calculator"))
     tracer = AirframeTracer(trace_dir=tmp_path / "traces")
     runner = WorkflowRunner(tracer=tracer)
 
@@ -107,14 +107,17 @@ def test_multiturn_react_tool_loop_basic_calculator(tmp_path: Path) -> None:
         ),
         _decision_resp(
             AgentStepDecision(
-                thought="The tool returned 30.0. Now emitting final CalculationResult.",
+                thought="The tool returned 30.0. Now emitting final CompoundInterestContract.",
                 action="final_answer",
                 final_output={
-                    "query": "(10 + 5) * 2",
-                    "result": 30.0,
-                    "formatted_result": "30",
-                    "steps": ["10 + 5 = 15", "15 * 2 = 30"],
-                    "status": "SUCCESS",
+                    "currency": "₹",
+                    "principal": 10000.0,
+                    "rate_percent": 5.0,
+                    "time_years": 3.0,
+                    "compounding_frequency": 1,
+                    "total_amount": 11576.25,
+                    "total_interest": 1576.25,
+                    "explanation": "Verified with the calculate tool: (10 + 5) * 2 = 30.",
                 },
             )
         ),
@@ -122,11 +125,11 @@ def test_multiturn_react_tool_loop_basic_calculator(tmp_path: Path) -> None:
 
     result = asyncio.run(runner.run(pack, "Compute (10 + 5) * 2", adapter))
 
-    assert result.workflow_id == "basic-calculator"
-    assert result.entrypoint_agent == "calculator"
+    assert result.workflow_id == "single-tool-calculator"
+    assert result.entrypoint_agent == "financial-calculator"
     assert result.turns_executed == 2
     assert result.tools_called == ["calculate"]
-    assert result.output["result"] == 30.0
+    assert result.output["total_amount"] == 11576.25
     assert result.total_tokens == 200
 
     # Verify durable trace tree
@@ -134,7 +137,7 @@ def test_multiturn_react_tool_loop_basic_calculator(tmp_path: Path) -> None:
     assert len(spans) == 4  # root + turn1 model + tool.calculate + turn2 model
     tree = build_trace_tree(spans)
     root = tree["roots"][0]
-    assert root["name"] == "workflow.basic-calculator"
+    assert root["name"] == "workflow.single-tool-calculator"
     child_names = [c["name"] for c in root["children"]]
     assert child_names == ["model.turn_1", "tool.calculate", "model.turn_2"]
 

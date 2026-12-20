@@ -30,7 +30,7 @@ from airframe.tools import (
 def test_load_real_workflow_tools_and_execute():
     """Load unmodified workflow tools.py files and execute both sync and async tools."""
     repo_root = Path(__file__).resolve().parent.parent.parent
-    calc_tools_path = repo_root / "workflows" / "basic-calculator" / "tools.py"
+    calc_tools_path = repo_root / "workflows" / "calculator" / "tools.py"
     weather_tools_path = repo_root / "workflows" / "weather-forecaster" / "tools.py"
 
     registry = ToolRegistry()

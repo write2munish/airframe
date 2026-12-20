@@ -126,7 +126,7 @@ flowchart TD
 ### Workflow Packaging & CLI
 
 #### FR-15: Self-Contained Workflow Packs & CLI
-- [x] `WorkflowManifest`, `WorkflowPack.load_tools()`, `WorkflowPack.load_sensors()`, and packs under `workflows/` (`pr-reviewer`, `basic-calculator`, `calculator`, `weather-forecaster`, `java-jwt-triage`, `patch-verifier`, `code-auditor-swarm`).
+- [x] `WorkflowManifest`, `WorkflowPack.load_tools()`, `WorkflowPack.load_sensors()`, and packs under `workflows/` (`patch-verifier`, `code-auditor-swarm`, `java-jwt-triage`, `pr-reviewer`, `calculator`, `weather-forecaster`).
 - [x] `airframe run`, `airframe test`, `airframe compare`, `airframe trace`, and `airframe init workflow` (`src/airframe/cli.py`, verified in `tests/unit/test_cli.py`, `tests/unit/test_workflows_and_diff.py`, `tests/unit/test_weather_forecaster.py`, & `tests/unit/test_showcase_workflows.py`).
 
 ---

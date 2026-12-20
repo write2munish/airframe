@@ -4,13 +4,14 @@
 * **Date:** 2026-11-11
 * **Deciders:** Core Engineering Team
 * **Tags:** `architecture`, `governance`, `concurrency`, `budget`, `toctou`, `orchestration`
-* **Related:** [ADR 0001](0001-workflow-vs-container-isolation.md), [`src/airframe/governance/circuit_breakers.py`](../../src/airframe/governance/circuit_breakers.py), [`tests/unit/test_budget_concurrency.py`](../../tests/unit/test_budget_concurrency.py)
+* **Note:** Runtime components named below (`WorkflowRunner`, `SupervisorAgent`) are archived on `archive/runtime-v0.1`; the budget model itself is governance core and unchanged.
+* **Related:** [`src/airframe/governance/circuit_breakers.py`](../../src/airframe/governance/circuit_breakers.py), [`tests/unit/test_governance_core.py`](../../tests/unit/test_governance_core.py)
 
 ---
 
 ## 1. Context & Problem Statement
 
-In Phase 1 of Airframe's correctness gates, [`tests/unit/test_budget_concurrency.py`](../../tests/unit/test_budget_concurrency.py) proved a Time-of-Check to Time-of-Use (**TOCTOU**) concurrency hazard in budget enforcement:
+In Phase 1 of Airframe's correctness gates, [`tests/unit/test_governance_core.py`](../../tests/unit/test_governance_core.py) proved a Time-of-Check to Time-of-Use (**TOCTOU**) concurrency hazard in budget enforcement:
 
 * `BudgetTracker` previously offered only `record_usage(input_tokens, output_tokens, cost_usd)`, invoked **post-hoc** after `await adapter.invoke_contract(...)` returned.
 * When $N$ concurrent async workers share one `BudgetTracker` with a tight ceiling (e.g., 6 workers racing on a 100-token cap at 80 tokens/call), every coroutine observes unexhausted committed totals before hitting `await`, dispatches all $N$ model calls in parallel, and overshoots the budget $N$-fold ($480 > 100$) before `BudgetExceededError` finally fires too late.
@@ -33,7 +34,7 @@ Inspecting Airframe's runtime components clarifies the exact boundary of shared 
 | **`EventBus` & `LifecycleManager`** | `src/airframe/ipc/{bus,lifecycle}.py` | In-memory `asyncio.Queue` & `asyncio.Task` registry | Single Python process |
 | **`DiskStateManager` & `WorktreeManager`** | `src/airframe/state/disk.py`, `src/airframe/isolation/worktree.py` | `fcntl.flock` + `fsync` JSON/markdown files | Cross-process crash durability on disk |
 
-Airframe's model calls, tool loops, and supervisor/worker delegation execute under an **In-Process Worker Model**: workers are concurrent `asyncio` tasks (and optionally worker threads sharing one `BudgetTracker` instance) living inside a single host OS process. Cross-process OS workers communicating over sockets or containers (cf. ADR 0001 `"container"` mode) are not yet spawned by `WorkflowRunner` or `SupervisorAgent`.
+Airframe's model calls, tool loops, and supervisor/worker delegation execute under an **In-Process Worker Model**: workers are concurrent `asyncio` tasks (and optionally worker threads sharing one `BudgetTracker` instance) living inside a single host OS process. Cross-process OS workers communicating over sockets or containers are out of scope for the governance core.
 
 ---
 
@@ -66,7 +67,7 @@ Model budget accounting as a two-phase in-memory ledger protected by a short-liv
 ### Option 4: External Transactional Quota Service (SQLite WAL / Redis / HTTP Lease Server) — *Deferred*
 Back `BudgetTracker` with an external transactional store using TTL leases.
 
-* **Why deferred:** Adds operational setup friction and latency disproportionate to Airframe's current single-process workflow runner (violating ADR 0001's zero-daemon developer experience baseline until multi-process runners exist).
+* **Why deferred:** Adds operational setup friction and latency disproportionate to Airframe's in-process governance core.
 
 ---
 
@@ -108,7 +109,7 @@ sequenceDiagram
 ## 5. Consequences
 
 ### Positive
-* Closes the $N$-worker TOCTOU overshoot gate (`test_budget_concurrency.py`) without serializing model HTTP calls or creating filesystem lock files.
+* Closes the $N$-worker TOCTOU overshoot gate (`test_governance_core.py`) without serializing model HTTP calls or creating filesystem lock files.
 * Eliminates silent reservation leaks across failed model calls, timeouts, and cancelled asyncio tasks via idempotent `refund`/`release`.
 * Preserves backward compatibility for direct `BudgetTracker.record_usage(...)` unit callers while making all mutations thread-safe.
 
@@ -125,5 +126,5 @@ Revisit this ADR and introduce an external transactional lease backend (e.g., SQ
 | Trigger | Concrete Threshold | Migration Path |
 | :--- | :--- | :--- |
 | **1. Subprocess Worker Pools** | `SupervisorAgent` delegates work across `multiprocessing` / `subprocess` workers that invoke `ModelAdapter` directly. | Extract `BudgetLedger` protocol behind `BudgetTracker`; swap in-process dict for SQLite `BEGIN IMMEDIATE` reservation rows with PID/lease TTL. |
-| **2. Containerized Execution (ADR 0001 Phase 7)** | `"container"` workspace agents hold provider credentials directly inside isolated Docker/MicroVM runtimes. | Proxy model calls through a host quota sidecar issuing short-lived `BudgetReservation` leases over IPC/HTTP. |
+| **2. Containerized Execution** | `"container"` workspace agents hold provider credentials directly inside isolated Docker/MicroVM runtimes. | Proxy model calls through a host quota sidecar issuing short-lived `BudgetReservation` leases over IPC/HTTP. |
 | **3. Multi-Host / Tenant SaaS Quotas** | Multiple Airframe coordinator replicas serve one shared tenant spending cap. | Back the reservation ledger with Redis Lua atomic scripts or transactional DB leases with expiry reaping. |

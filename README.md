@@ -163,7 +163,7 @@ Full version with the human-approval denial:
 ## 🗺️ Roadmap
 
 Shipped in v0.1.0: executable guards, atomic budget gating, approval
-gates, audit traces, swappable engines, workflow packs. Next, in order:
+gates, audit traces, LangGraph mounting, PII redaction. Next, in order:
 
 1. **MCP governance** — wrap MCP tool calls in the same
    allowlist / budget / approval / audit path

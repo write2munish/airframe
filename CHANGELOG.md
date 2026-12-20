@@ -18,14 +18,19 @@ All notable changes to Airframe are documented here. The format follows
   via Microsoft Presidio before prompt/log/trace, including IN_AADHAAR and
   IN_PAN recognizers and custom account-ID patterns. Diagnostics carry
   entity types and counts only, never original values.
-- Issue and PR templates; starter issues for MCP governance, LangGraph
-  adapter, durable approval, prompt-injection sensor and OTel packaging.
+- LangGraph governance adapter (`airframe.integrations.langgraph.govern_tools`,
+  optional `airframe-harness[langgraph]` extra): allowlist, approval and
+  budget governance on LangChain/LangGraph tools, denials before execution.
+- Issue and PR templates; starter issues for MCP governance, durable
+  approval, prompt-injection sensor and OTel packaging.
 
 ### Changed
 - README restructured around governance: pip-install-first quickstart,
   threat-to-mechanism table, forward roadmap.
 - `workflows/` curated from 7 packs to 6 (basic-calculator merged into
   calculator) with a ranked pack index.
+- Runtime examples demoted to optional proof surface; SHOWCASE.md removed,
+  CLI tour folded into README.
 - CLI help and package docstring use governance-harness positioning
   everywhere; unused imports removed across src and tests.
 

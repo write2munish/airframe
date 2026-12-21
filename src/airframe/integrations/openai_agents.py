@@ -1,0 +1,97 @@
+"""Mount Airframe governance on OpenAI Agents SDK function tools.
+
+Install with ``pip install airframe-harness[openai-agents]``. Wrap the
+tools you would hand to an ``Agent``; every call then passes the same
+allowlist / approval / budget governance as a native Airframe tool,
+before execution, with denials returned to the agent as tool results.
+
+    from airframe.integrations.openai_agents import govern_tools
+
+    tools = govern_tools(
+        [get_balance, refund_payment],
+        allowed_tools=["get_balance"],
+        approval_callback=lambda action: False,
+    )
+    agent = Agent(name="payments", tools=tools)
+"""
+
+from __future__ import annotations
+
+import contextvars
+import json
+from typing import Any, Callable
+
+from airframe.governance import BudgetTracker, HumanApprovalGate
+from airframe.harness import GovernanceDenied, Harness
+from airframe.telemetry import AirframeTracer
+
+_INSTALL_HINT = (
+    "OpenAI Agents integration requires the optional extra: "
+    "pip install 'airframe-harness[openai-agents]'"
+)
+
+_current_ctx: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "airframe_openai_agents_ctx", default=None
+)
+
+
+def govern_tools(
+    tools: list[Any],
+    allowed_tools: list[str],
+    approval_callback: Callable[[str], bool] | None = None,
+    budget: BudgetTracker | None = None,
+    estimated_cost_usd: float = 0.0,
+    approval_gate: HumanApprovalGate | None = None,
+    tracer: AirframeTracer | None = None,
+) -> list[Any]:
+    """Return governed copies of OpenAI Agents SDK function tools.
+
+    Denied calls never execute the underlying tool; the agent receives a
+    ``DENIED by Airframe governance: ...`` tool result instead.
+    """
+    try:
+        from agents.tool import FunctionTool
+    except ImportError as exc:
+        raise ImportError(_INSTALL_HINT) from exc
+
+    harness = Harness(
+        allowed_tools=allowed_tools,
+        approval_gate=approval_gate,
+        approval_callback=approval_callback or (lambda _action: False),
+        budget=budget,
+        estimated_cost_usd=estimated_cost_usd,
+        tracer=tracer,
+    )
+
+    def make_governed(tool: Any) -> Any:
+        original_invoke = tool.on_invoke_tool
+
+        async def _forward(**kwargs: Any) -> Any:
+            return await original_invoke(_current_ctx.get(), json.dumps(kwargs))
+
+        harness.registry.register(_forward, name=tool.name)
+
+        async def governed_invoke(ctx: Any, input_json: str) -> Any:
+            try:
+                arguments = json.loads(input_json) if input_json else {}
+            except json.JSONDecodeError:
+                arguments = {}
+            if not isinstance(arguments, dict):
+                arguments = {"value": arguments}
+            token = _current_ctx.set(ctx)
+            try:
+                return await harness.call(tool.name, arguments)
+            except GovernanceDenied as err:
+                return f"DENIED by Airframe governance: {err}"
+            finally:
+                _current_ctx.reset(token)
+
+        return FunctionTool(
+            name=tool.name,
+            description=tool.description,
+            params_json_schema=tool.params_json_schema,
+            on_invoke_tool=governed_invoke,
+            strict_json_schema=getattr(tool, "strict_json_schema", True),
+        )
+
+    return [make_governed(tool) for tool in tools]

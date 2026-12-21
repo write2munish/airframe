@@ -103,6 +103,39 @@ tools = govern_tools(
 Optional extras: `airframe-harness[pii]` (Presidio redaction),
 `airframe-harness[langgraph]`.
 
+### OpenTelemetry
+
+Install the optional bridge with `pip install 'airframe-harness[otel]'`.
+Airframe continues to write its JSONL audit log; mirroring spans to
+OpenTelemetry is opt-in. Configure a tracer provider and exporter in your
+application before creating an `AirframeTracer`. For an OTLP/HTTP collector:
+
+```python
+import os
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from airframe.telemetry import AirframeTracer
+
+os.environ["AIRFRAME_OTEL"] = "1"
+os.environ.setdefault("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
+provider = TracerProvider()
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+trace.set_tracer_provider(provider)
+
+tracer = AirframeTracer()
+with tracer.start_span("example", kind="tool"):
+    pass
+provider.shutdown()  # Flush before the application exits.
+```
+
+Run an OTLP/HTTP collector at the configured endpoint and inspect its trace
+backend for the `example` span. Alternatively, setting
+`OTEL_EXPORTER_OTLP_ENDPOINT` enables the bridge and configures the OTLP
+exporter's base endpoint. Installing the extra alone does not configure an
+exporter or enable mirroring.
+
 ## Examples
 
 Every capability has a runnable example, 0 API keys unless noted:

@@ -149,6 +149,7 @@ Every capability has a runnable example, 0 API keys unless noted:
 | [`budget_and_traces.py`](examples/budget_and_traces.py) | Budget lifecycle + audit traces |
 | [`mcp_governance.py`](examples/mcp_governance.py) | MCP tool calls governed, mock server, 0 keys |
 | [`openai_agents_governance.py`](examples/openai_agents_governance.py) | Governance mounted on OpenAI Agents SDK tools, 0 keys |
+| [`crewai_governance.py`](examples/crewai_governance.py) | Governance mounted on CrewAI tools, 0 keys |
 
 ## CLI
 
@@ -191,7 +192,7 @@ traces, LangGraph + MCP mounting, PII redaction, shared Harness pipeline. Next, 
 1. **Durable approval gate** — pause, persist, resume after a human decides
 2. **Prompt-injection sensor**
 3. ~~OpenAI Agents SDK adapter~~ — shipped (`airframe.integrations.openai_agents`)
-4. **OpenTelemetry packaging** — ship the optional bridge as an installable extra
+4. ~~OpenTelemetry packaging~~ — shipped the optional bridge as an installable extra
 
 Honest limits today: budget gating is in-process (ADR 0002); approval is
 synchronous (durable pause/resume is roadmap). Starter issues track each item.

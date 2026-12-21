@@ -7,6 +7,8 @@ All notable changes to Airframe are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- CrewAI adapter (`airframe.integrations.crewai.govern_tools`,
+  optional `airframe-harness[crewai]` extra) with runnable 0-key example.
 - OpenAI Agents SDK adapter (`airframe.integrations.openai_agents.govern_tools`,
   optional `airframe-harness[openai-agents]` extra) with runnable 0-key example.
 

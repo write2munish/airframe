@@ -52,8 +52,10 @@ class GovernedMCPSession:
             try:
                 from mcp.types import CallToolResult, TextContent
 
-                return CallToolResult(
-                    is_error=True, content=[TextContent(type="text", text=text)]
+                # is_error/isError kwarg name varies by SDK version.
+                return CallToolResult.model_validate(
+                    {"isError": True,
+                     "content": [TextContent(type="text", text=text)]}
                 )
             except ImportError:
                 return {"isError": True,

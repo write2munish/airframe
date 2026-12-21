@@ -153,6 +153,14 @@ function tools for an `Agent`. Denied calls never execute; the agent
 receives a `DENIED by Airframe governance: ...` result. See
 `examples/openai_agents_governance.py`.
 
+## CrewAI
+
+`airframe.integrations.crewai.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., tracer=...)`
+(extra: `airframe-harness[crewai]`) returns governed copies of CrewAI
+tools. Denied calls never execute; the agent receives a
+`DENIED by Airframe governance: ...` result. See
+`examples/crewai_governance.py`.
+
 ## Shared Harness + MCP
 
 One pipeline for every adapter: reserve → allowlist → approval →

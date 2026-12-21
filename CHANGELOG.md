@@ -6,6 +6,10 @@ All notable changes to Airframe are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- OpenAI Agents SDK adapter (`airframe.integrations.openai_agents.govern_tools`,
+  optional `airframe-harness[openai-agents]` extra) with runnable 0-key example.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
@@ -20,8 +24,22 @@ All notable changes to Airframe are documented here. The format follows
   entity types and counts only, never original values.
 - LangGraph governance adapter (`airframe.integrations.langgraph.govern_tools`,
   optional `airframe-harness[langgraph]` extra) with runnable example.
-- Issue and PR templates; starter issues for MCP governance, durable
-  approval, prompt-injection sensor and OTel packaging.
+- MCP governance (`airframe.integrations.mcp.govern_mcp_session`): wrap any
+  MCP session so tool calls pass the same allowlist, approval, atomic
+  budget and audit-trace path; denied calls return an MCP-style error
+  result and never reach the server.
+- Shared `Harness` pipeline (`airframe.Harness`, `@harness.govern`): one
+  reserve → allowlist → approval → execute → reconcile/refund → trace path
+  reused by the LangGraph and MCP adapters.
+- Argument-aware approval rules (`ApprovalRule`, e.g. require a human when
+  `refund_payment.amount_inr > 5000`); approval matching now covers
+  snake_case, camelCase and hyphenated tool names without false-positiving
+  on arguments such as `{"date_format": "ISO"}`.
+- Animated terminal demo and an honest framework comparison table in the
+  README; `airframe demo` writes a real audit trace that `airframe trace`
+  renders with decision, status, duration and reason.
+- Issue and PR templates; starter issues for durable approval,
+  prompt-injection sensor and OTel packaging.
 
 ### Changed
 - README restructured around governance: pip-install-first quickstart,
@@ -44,6 +62,13 @@ All notable changes to Airframe are documented here. The format follows
 - Telemetry: OpenTelemetry bridge is opt-in (`AIRFRAME_OTEL=1` or
   `OTEL_EXPORTER_OTLP_ENDPOINT`); installed opentelemetry alone no
   longer exports spans to a default localhost collector.
+- Approval rules are evaluated on Pydantic-coerced arguments, so a
+  string-encoded number (`amount_inr="99999"`) can no longer bypass a
+  threshold rule.
+- Budget reservations are refunded on any exception (including
+  cancellation), reconciled on success, and budget denials are recorded
+  in the audit trace; the LangGraph adapter no longer leaks reservations
+  or crashes inside async runs.
 
 ## [0.1.0]
 

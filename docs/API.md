@@ -145,6 +145,14 @@ airframe info     # version and governance surface
 airframe trace    # latest audit trace tree
 ```
 
+## OpenAI Agents SDK
+
+`airframe.integrations.openai_agents.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., tracer=...)`
+(extra: `airframe-harness[openai-agents]`) returns governed copies of
+function tools for an `Agent`. Denied calls never execute; the agent
+receives a `DENIED by Airframe governance: ...` result. See
+`examples/openai_agents_governance.py`.
+
 ## Shared Harness + MCP
 
 One pipeline for every adapter: reserve → allowlist → approval →

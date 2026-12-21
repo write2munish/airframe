@@ -159,7 +159,7 @@ traces, LangGraph + MCP mounting, PII redaction, shared Harness pipeline. Next, 
 1. **Durable approval gate** — pause, persist, resume after a human decides
 2. **Prompt-injection sensor**
 3. ~~OpenAI Agents SDK adapter~~ — shipped (`airframe.integrations.openai_agents`)
-4. **OpenTelemetry packaging** — ship the optional bridge as an installable extra
+4. ~~OpenTelemetry packaging~~ — shipped the optional bridge as an installable extra
 
 Honest limits today: budget gating is in-process (ADR 0002); approval is
 synchronous (durable pause/resume is roadmap). Starter issues track each item.

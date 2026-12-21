@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "airframe-harness"
-version = "0.2.0"
+version = "0.3.0"
 description = "The governance harness for AI agents: executable guards, atomic budget gating, approval gates and audit traces outside the prompt."
 readme = "README.md"
 requires-python = ">=3.10"

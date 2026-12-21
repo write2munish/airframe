@@ -6,7 +6,12 @@ All notable changes to Airframe are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
 ### Added
+- OpenTelemetry bridge packaged as `airframe-harness[otel]` extra
+  (contributed by @oijiqsoji, #33): opt-in span mirroring to an OTLP
+  collector; installing the extra alone enables nothing.
 - CrewAI adapter (`airframe.integrations.crewai.govern_tools`,
   optional `airframe-harness[crewai]` extra) with runnable 0-key example.
 - OpenAI Agents SDK adapter (`airframe.integrations.openai_agents.govern_tools`,

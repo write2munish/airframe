@@ -116,6 +116,7 @@ Every capability has a runnable example, 0 API keys unless noted:
 | [`budget_and_traces.py`](examples/budget_and_traces.py) | Budget lifecycle + audit traces |
 | [`mcp_governance.py`](examples/mcp_governance.py) | MCP tool calls governed, mock server, 0 keys |
 | [`openai_agents_governance.py`](examples/openai_agents_governance.py) | Governance mounted on OpenAI Agents SDK tools, 0 keys |
+| [`crewai_governance.py`](examples/crewai_governance.py) | Governance mounted on CrewAI tools, 0 keys |
 
 ## CLI
 

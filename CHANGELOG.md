@@ -7,6 +7,19 @@ All notable changes to Airframe are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Auth-method allowlist (#54): `HumanApprovalGate(allowed_auth_methods=
+  {"passkey", "hardware_key"}, auth_method_amount_threshold=...)` adds
+  payments-style step-up authentication — above the threshold a fresh
+  SMS OTP no longer approves; omit the threshold to require strong
+  methods for every approval. Matching
+  `ApprovalRule(allowed_auth_methods=...)` narrows further (allowlists
+  intersect). Missing `auth_method` denies fail-closed when an
+  allowlist applies (plain bool callbacks included); below the
+  threshold they are unaffected. Crossing the threshold demands
+  approval even without an `ApprovalRule`, and amount magnitude
+  binds, so a negative amount cannot slip under the threshold or a
+  delegation ceiling. Audit spans record
+  `approval.required_auth_methods` beside the presented method.
 - Identity-bound approval (#48): `approval_callback` may return an
   `ApprovalDecision` (approver, auth method, `authenticated_at`,
   `Delegation` with tool scope, amount ceiling and expiry) instead of

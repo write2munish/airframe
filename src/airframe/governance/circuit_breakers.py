@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import fnmatch
+import math
 import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 if TYPE_CHECKING:
     from airframe.telemetry import AirframeTracer
@@ -494,10 +495,47 @@ class RecursionLimiter:
             )
 
 
+def _normalise_auth_methods(
+    methods: Iterable[str] | None,
+) -> tuple[str, ...] | None:
+    """Validate/normalise an auth-method allowlist. None = no restriction.
+
+    Method names compare case-insensitively (``Passkey`` == ``passkey``)
+    and are stored sorted for deterministic reasons and traces. An empty
+    allowlist would deny every approval, so it is a config error.
+    """
+    if methods is None:
+        return None
+    if isinstance(methods, str):
+        raise ValueError(
+            "allowed_auth_methods must be a collection of method names, "
+            "not a single string"
+        )
+    normalised = set()
+    for method in methods:
+        if not isinstance(method, str) or not method.strip():
+            raise ValueError(
+                f"allowed_auth_methods entries must be non-empty strings, "
+                f"got {method!r}"
+            )
+        normalised.add(method.strip().lower())
+    if not normalised:
+        raise ValueError(
+            "allowed_auth_methods must name at least one method; "
+            "use None for no restriction"
+        )
+    return tuple(sorted(normalised))
+
+
 @dataclass(frozen=True)
 class ApprovalRule:
     """Argument-aware approval: require a human when a tool argument
     crosses a threshold, e.g. ApprovalRule("refund_payment", "amount_inr", gt=5000).
+
+    ``allowed_auth_methods`` adds step-up authentication to the rule:
+    when the rule matches, the approver must have authenticated with
+    one of those methods (e.g. ``{"passkey", "hardware_key"}``), so a
+    fresh SMS OTP is not enough for a high-value refund.
     """
 
     tool: str
@@ -505,6 +543,14 @@ class ApprovalRule:
     gt: float | None = None
     lt: float | None = None
     equals: Any = None
+    allowed_auth_methods: Iterable[str] | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "allowed_auth_methods",
+            _normalise_auth_methods(self.allowed_auth_methods),
+        )
 
     def matches(self, tool_name: str, arguments: dict[str, Any]) -> bool:
         if tool_name != self.tool or self.argument not in arguments:
@@ -519,6 +565,11 @@ class ApprovalRule:
                 return False
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return False
+        if not math.isfinite(value):
+            # NaN compares False against every threshold, so without this
+            # a NaN amount would slip past the rule entirely. Force the
+            # approval gate, which denies non-finite amounts outright.
+            return True
         if self.gt is not None and value > self.gt:
             return True
         return self.lt is not None and value < self.lt
@@ -536,9 +587,12 @@ def _to_epoch(value: datetime | float | int | None) -> float | None:
 
 
 def _iso(epoch: float | None) -> str | None:
-    if epoch is None:
+    if epoch is None or not math.isfinite(epoch):
         return None
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+    try:
+        return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -547,8 +601,10 @@ class Delegation:
     amount, until when. ``tools=None`` means any tool; entries may use
     ``*`` wildcards. ``max_amount=None`` means no amount ceiling; when
     set, the amount is read from ``amount_argument`` (auto-detected
-    from common names like ``amount_inr`` when not given) and a call
-    whose amount cannot be verified is denied — fail closed.
+    from common names like ``amount_inr`` when not given, binding the
+    largest amount-like argument present) and a call whose amount
+    cannot be verified — including a non-finite amount — is denied,
+    fail closed.
     ``expires_at=None`` is a standing delegation.
     """
 
@@ -582,6 +638,9 @@ class ApprovalDecision:
     authenticated_at: datetime | float | None = None
     delegation: Delegation | None = None
     reason: str | None = None
+    # Set by the gate (not the callback) when an auth-method allowlist
+    # applies to this call, so the trace records required vs presented.
+    required_auth_methods: tuple[str, ...] | None = None
 
     def trace_attributes(self) -> dict[str, Any]:
         """Audit-span attributes. Identity and mandate, never secrets."""
@@ -590,6 +649,10 @@ class ApprovalDecision:
             attrs["approval.approver"] = self.approver
         if self.auth_method is not None:
             attrs["approval.auth_method"] = self.auth_method
+        if self.required_auth_methods is not None:
+            attrs["approval.required_auth_methods"] = ",".join(
+                self.required_auth_methods
+            )
         authenticated = _iso(_to_epoch(self.authenticated_at))
         if authenticated is not None:
             attrs["approval.authenticated_at"] = authenticated
@@ -630,6 +693,16 @@ class HumanApprovalGate:
     approving for the wrong person on an old session), and
     ``require_identity=True`` denies approvals that name no approver.
     Both are opt-in; plain bool callbacks are unaffected unless set.
+
+    Auth-method allowlist (#54): ``allowed_auth_methods`` ranks method
+    strength, which freshness alone does not — a fresh SMS OTP is not
+    a passkey. With ``auth_method_amount_threshold`` the allowlist is
+    step-up auth, applying only above that amount (payments style);
+    without it, it applies to every approval. A matching
+    ``ApprovalRule(allowed_auth_methods=...)`` narrows further; gate
+    and rule allowlists intersect. When an allowlist applies, an
+    approval presenting no method — including a plain bool callback —
+    denies fail-closed.
     """
 
     DEFAULT_SENSITIVE_PATTERNS = [
@@ -649,14 +722,34 @@ class HumanApprovalGate:
         rules: list[ApprovalRule] | None = None,
         max_auth_age_seconds: float | None = None,
         require_identity: bool = False,
+        allowed_auth_methods: Iterable[str] | None = None,
+        auth_method_amount_threshold: float | None = None,
+        auth_method_amount_argument: str | None = None,
         _clock: Callable[[], float] = time.time,
     ) -> None:
-        if max_auth_age_seconds is not None and max_auth_age_seconds <= 0:
+        if max_auth_age_seconds is not None and (
+            not math.isfinite(max_auth_age_seconds) or max_auth_age_seconds <= 0
+        ):
             raise ValueError("max_auth_age_seconds must be positive or None")
+        if auth_method_amount_threshold is not None:
+            if allowed_auth_methods is None:
+                raise ValueError(
+                    "auth_method_amount_threshold requires allowed_auth_methods"
+                )
+            if (
+                not math.isfinite(auth_method_amount_threshold)
+                or auth_method_amount_threshold < 0
+            ):
+                raise ValueError(
+                    "auth_method_amount_threshold must be finite and >= 0"
+                )
         self.sensitive_patterns = sensitive_patterns or self.DEFAULT_SENSITIVE_PATTERNS
         self.rules = rules or []
         self.max_auth_age_seconds = max_auth_age_seconds
         self.require_identity = require_identity
+        self.allowed_auth_methods = _normalise_auth_methods(allowed_auth_methods)
+        self.auth_method_amount_threshold = auth_method_amount_threshold
+        self.auth_method_amount_argument = auth_method_amount_argument
         self._clock = _clock
 
     @staticmethod
@@ -669,7 +762,8 @@ class HumanApprovalGate:
         command_or_action: str,
         arguments: dict[str, Any] | None = None,
     ) -> bool:
-        """True if the action name is sensitive or an ApprovalRule matches.
+        """True if the action name is sensitive, an ApprovalRule matches,
+        or the step-up auth threshold is crossed.
 
         ``command_or_action`` is the tool/action name. For backwards
         compatibility a full action string is accepted, but only its
@@ -684,8 +778,41 @@ class HumanApprovalGate:
             if re.search(pattern, normalised, flags=re.IGNORECASE):
                 return True
         if arguments is not None:
-            return any(rule.matches(name, arguments) for rule in self.rules)
+            if any(rule.matches(name, arguments) for rule in self.rules):
+                return True
+            return self._step_up_triggered(arguments)
         return False
+
+    def _step_up_triggered(self, arguments: dict[str, Any]) -> bool:
+        """True when the auth-method amount threshold demands approval.
+
+        The threshold is a trigger, not just a validator: a gate
+        configured with only ``allowed_auth_methods`` +
+        ``auth_method_amount_threshold`` (no ApprovalRule, tool name
+        not sensitive) must still stop a high-value call, or "above
+        10,000 only strong methods approve" approves nothing at all.
+        Magnitude binds, so a negative amount cannot slip under.
+        An amount-like argument that is present but unverifiable
+        (non-finite, unparseable) cannot prove it is below the
+        threshold, so it triggers too; no amount argument at all
+        does not — a balance check is not a high-value call.
+        """
+        if (
+            self.allowed_auth_methods is None
+            or self.auth_method_amount_threshold is None
+        ):
+            return False
+        amount = self._call_amount(self.auth_method_amount_argument, arguments)
+        if amount is not None:
+            return abs(amount) > self.auth_method_amount_threshold
+        names = (
+            (self.auth_method_amount_argument,)
+            if self.auth_method_amount_argument
+            else _AMOUNT_ARGUMENTS
+        )
+        return any(
+            name in arguments and arguments[name] is not None for name in names
+        )
 
     def request_approval(
         self,
@@ -712,7 +839,15 @@ class HumanApprovalGate:
                 "approval_callback must return bool or ApprovalDecision, "
                 f"got {type(raw).__name__}; denying fail-closed"
             )
-        if not decision.approved:
+        # Stamp what this call required so ALLOW and DENY traces both
+        # record required vs presented method. The gate owns this
+        # field; a callback-supplied value is overwritten/cleared.
+        required = self._required_auth_methods(tool_name, arguments or {})
+        if required is not None or decision.required_auth_methods is not None:
+            decision = replace(decision, required_auth_methods=required)
+        if decision.approved is not True:
+            # Only a literal True approves: a truthy non-bool such as
+            # "false" must never read as a yes.
             detail = f": {decision.reason}" if decision.reason else ""
             raise ApprovalRejectedError(
                 f"Operation rejected by human operator: '{action_description}'{detail}",
@@ -720,6 +855,45 @@ class HumanApprovalGate:
             )
         self._validate_decision(decision, tool_name, arguments or {})
         return decision
+
+    def _required_auth_methods(
+        self, tool_name: str | None, arguments: dict[str, Any]
+    ) -> tuple[str, ...] | None:
+        """Auth methods this call demands, or None if unrestricted.
+
+        Gate allowlist (step-up above the amount threshold when set;
+        an amount that cannot be verified cannot prove it is below
+        the threshold, so the allowlist applies — fail closed) and
+        matching-rule allowlists intersect: every applicable policy
+        must be satisfied.
+        """
+        required: set[str] | None = None
+
+        def narrow(methods: tuple[str, ...]) -> None:
+            nonlocal required
+            required = set(methods) if required is None else required & set(methods)
+
+        if self.allowed_auth_methods is not None:
+            if self.auth_method_amount_threshold is None:
+                narrow(self.allowed_auth_methods)
+            else:
+                amount = self._call_amount(
+                    self.auth_method_amount_argument, arguments
+                )
+                if (
+                    amount is None
+                    or abs(amount) > self.auth_method_amount_threshold
+                ):
+                    narrow(self.allowed_auth_methods)
+        if tool_name is not None:
+            for rule in self.rules:
+                if rule.allowed_auth_methods is not None and rule.matches(
+                    tool_name, arguments
+                ):
+                    narrow(rule.allowed_auth_methods)  # type: ignore[arg-type]
+        if required is None:
+            return None
+        return tuple(sorted(required))
 
     def _validate_decision(
         self,
@@ -735,11 +909,24 @@ class HumanApprovalGate:
                 f"Approval denied before execution: {reason}", decision=decision
             )
 
-        if self.require_identity and not decision.approver:
+        approver = decision.approver if isinstance(decision.approver, str) else ""
+        if self.require_identity and not approver.strip():
             deny("gate requires an identified approver, decision names none")
+
+        # A non-finite amount compares False against every ceiling and
+        # threshold, so it can never be verified — deny it outright,
+        # delegation or not.
+        for name in _AMOUNT_ARGUMENTS:
+            if name in arguments and self._is_nonfinite_amount(arguments[name]):
+                deny(
+                    f"amount argument '{name}' is not a finite number; "
+                    "denying fail-closed"
+                )
 
         if self.max_auth_age_seconds is not None:
             authenticated_at = _to_epoch(decision.authenticated_at)
+            if authenticated_at is not None and not math.isfinite(authenticated_at):
+                deny("authenticated_at is not a finite timestamp; refusing to trust it")
             if authenticated_at is None:
                 deny(
                     "gate requires auth freshness "
@@ -757,10 +944,36 @@ class HumanApprovalGate:
                     "re-authenticate and approve again"
                 )
 
+        required_methods = decision.required_auth_methods
+        if required_methods is not None:
+            presented = (
+                decision.auth_method.strip().lower()
+                if isinstance(decision.auth_method, str)
+                else ""
+            )
+            required_text = ", ".join(required_methods) or "(none — conflicting allowlists)"
+            if not presented:
+                deny(
+                    "gate requires auth method in "
+                    f"{{{required_text}}} but the approval carries no "
+                    "auth_method; denying fail-closed"
+                )
+            if presented not in required_methods:
+                deny(
+                    f"auth method '{decision.auth_method}' is not allowed "
+                    f"for this call; required: {{{required_text}}} — "
+                    "re-authenticate with a stronger method and approve again"
+                )
+
         delegation = decision.delegation
         if delegation is None:
             return
         expires_at = _to_epoch(delegation.expires_at)
+        if expires_at is not None and not math.isfinite(expires_at):
+            deny(
+                "delegation expires_at is not a finite timestamp; "
+                "use None for a standing delegation"
+            )
         if expires_at is not None and expires_at <= now:
             deny(
                 f"delegation expired at {_iso(expires_at)}; "
@@ -772,28 +985,40 @@ class HumanApprovalGate:
                 f"{list(delegation.tools or ())}"
             )
         if delegation.max_amount is not None:
-            amount = self._call_amount(delegation, arguments)
+            if not math.isfinite(delegation.max_amount):
+                deny("delegation max_amount is not a finite number")
+            amount = self._call_amount(delegation.amount_argument, arguments)
             if amount is None:
                 deny(
                     "delegation caps amount at "
                     f"{delegation.max_amount} but no amount argument could be "
                     "verified for this call; denying fail-closed"
                 )
-            elif amount > delegation.max_amount:
+            elif abs(amount) > delegation.max_amount:
                 deny(
                     f"amount {amount} exceeds delegation ceiling "
                     f"{delegation.max_amount}"
                 )
 
     @staticmethod
-    def _call_amount(
-        delegation: Delegation, arguments: dict[str, Any]
-    ) -> float | None:
-        names = (
-            (delegation.amount_argument,)
-            if delegation.amount_argument
-            else _AMOUNT_ARGUMENTS
+    def _is_nonfinite_amount(value: Any) -> bool:
+        if isinstance(value, str):
+            try:
+                value = float(value)
+            except ValueError:
+                return False
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and not math.isfinite(value)
         )
+
+    @staticmethod
+    def _call_amount(
+        amount_argument: str | None, arguments: dict[str, Any]
+    ) -> float | None:
+        names = (amount_argument,) if amount_argument else _AMOUNT_ARGUMENTS
+        amounts: list[float] = []
         for name in names:
             if name is None or name not in arguments:
                 continue
@@ -804,6 +1029,16 @@ class HumanApprovalGate:
                 except ValueError:
                     return None
             if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return float(value)
+                if not math.isfinite(value):
+                    return None
+                amounts.append(float(value))
+            else:
+                return None
+        if not amounts:
             return None
-        return None
+        # Auto-detection can match several amount-like arguments (a
+        # small ``amount`` fee beside a large ``amount_inr`` principal).
+        # The ceiling must bind the largest of them by magnitude,
+        # never whichever name happens to be checked first, and a
+        # negative principal must not hide behind a small positive fee.
+        return max(amounts, key=abs)

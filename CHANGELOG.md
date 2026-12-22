@@ -6,6 +6,17 @@ All notable changes to Airframe are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Budget reservation expiry (#46): reservations carry a TTL
+  (`BudgetTracker(reservation_ttl_seconds=300)` by default, `None`
+  disables, `reserve(ttl_seconds=...)` overrides per hold). Expired
+  holds are swept lazily on the next reserve/check and released back
+  to the budget, emitting a `budget:reservation_expired` audit span;
+  late reconcile/refund after expiry never double-credits. `Harness`
+  re-validates the hold (`budget.renew(...)`) after approval and
+  immediately before execution, so a slow approval past the TTL denies
+  before the side effect instead of failing at reconcile.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

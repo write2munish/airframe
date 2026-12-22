@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 import uuid
-from dataclasses import dataclass
-from typing import Any, Callable
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from airframe.telemetry import AirframeTracer
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -78,6 +82,7 @@ class BudgetReservation:
     tokens: int = 0
     cost_usd: float = 0.0
     label: str = ""
+    expires_at: float | None = None  # monotonic clock; None = never expires
 
 
 class BudgetTracker:
@@ -88,9 +93,24 @@ class BudgetTracker:
         max_tokens: int | None = None,
         max_cost_usd: float | None = None,
         budget: Budget | None = None,
+        reservation_ttl_seconds: float | None = 300.0,
+        tracer: AirframeTracer | None = None,
+        on_reservation_expired: Callable[[BudgetReservation], None] | None = None,
+        _clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        """``reservation_ttl_seconds``: holds not reconciled/refunded within
+        this window expire and release back to the budget (lazy sweep on the
+        next reserve/check; no background thread). ``None`` disables expiry.
+        A hung call or dead process therefore cannot lock budget forever.
+        """
+        if reservation_ttl_seconds is not None and reservation_ttl_seconds <= 0:
+            raise ValueError("reservation_ttl_seconds must be positive or None")
         self.max_tokens: int | None = budget.max_tokens if budget else max_tokens
         self.max_cost_usd: float | None = budget.max_cost_usd if budget else max_cost_usd
+        self.reservation_ttl_seconds = reservation_ttl_seconds
+        self.tracer = tracer
+        self.on_reservation_expired = on_reservation_expired
+        self._clock = _clock
 
         self._lock = threading.Lock()
         self.total_input_tokens = 0
@@ -105,13 +125,19 @@ class BudgetTracker:
     def effective_tokens(self) -> int:
         """Return total committed plus currently reserved in-flight tokens."""
         with self._lock:
-            return self.total_tokens + self.reserved_tokens
+            expired = self._sweep_expired_locked()
+            value = self.total_tokens + self.reserved_tokens
+        self._emit_expired(expired)
+        return value
 
     @property
     def effective_cost_usd(self) -> float:
         """Return total committed plus currently reserved in-flight spend in USD."""
         with self._lock:
-            return self.total_cost_usd + self.reserved_cost_usd
+            expired = self._sweep_expired_locked()
+            value = self.total_cost_usd + self.reserved_cost_usd
+        self._emit_expired(expired)
+        return value
 
     @property
     def remaining_tokens(self) -> int | None:
@@ -119,7 +145,10 @@ class BudgetTracker:
         if self.max_tokens is None:
             return None
         with self._lock:
-            return max(0, self.max_tokens - (self.total_tokens + self.reserved_tokens))
+            expired = self._sweep_expired_locked()
+            value = max(0, self.max_tokens - (self.total_tokens + self.reserved_tokens))
+        self._emit_expired(expired)
+        return value
 
     @property
     def remaining_cost_usd(self) -> float | None:
@@ -127,13 +156,61 @@ class BudgetTracker:
         if self.max_cost_usd is None:
             return None
         with self._lock:
-            return max(0.0, self.max_cost_usd - (self.total_cost_usd + self.reserved_cost_usd))
+            expired = self._sweep_expired_locked()
+            value = max(0.0, self.max_cost_usd - (self.total_cost_usd + self.reserved_cost_usd))
+        self._emit_expired(expired)
+        return value
 
     @property
     def active_reservations_count(self) -> int:
         """Return number of un-reconciled in-flight reservations."""
         with self._lock:
-            return len(self._active_reservations)
+            expired = self._sweep_expired_locked()
+            value = len(self._active_reservations)
+        self._emit_expired(expired)
+        return value
+
+    def _sweep_expired_locked(self) -> list[BudgetReservation]:
+        """Release expired holds back to budget. Caller holds self._lock."""
+        now = self._clock()
+        expired = [
+            r for r in self._active_reservations.values()
+            if r.expires_at is not None and r.expires_at <= now
+        ]
+        for r in expired:
+            self._pop_reservation_locked(r)
+        return expired
+
+    def _emit_expired(self, expired: list[BudgetReservation]) -> None:
+        """Audit-trace expiry events. Called WITHOUT self._lock held."""
+        for r in expired:
+            if self.tracer is not None:
+                with self.tracer.start_span(
+                    "budget:reservation_expired", kind="tool",
+                    attributes={"event": "reservation_expired"},
+                ) as span:
+                    span.set_attribute("decision", "EXPIRED")
+                    span.set_attribute("reservation_id", r.reservation_id)
+                    span.set_attribute("label", r.label)
+                    span.set_attribute("tokens", r.tokens)
+                    span.set_attribute("cost_usd", r.cost_usd)
+                    span.set_attribute(
+                        "reason", "reservation TTL elapsed before reconcile/refund; "
+                        "hold released back to budget",
+                    )
+            if self.on_reservation_expired is not None:
+                self.on_reservation_expired(r)
+
+    def sweep_expired(self) -> list[BudgetReservation]:
+        """Release any expired reservations now; returns those released.
+
+        Sweeping also happens lazily on reserve/check/reconcile, so calling
+        this explicitly is optional (e.g. from a periodic health check).
+        """
+        with self._lock:
+            expired = self._sweep_expired_locked()
+        self._emit_expired(expired)
+        return expired
 
     def reserve(
         self,
@@ -141,38 +218,122 @@ class BudgetTracker:
         estimated_cost_usd: float = 0.0,
         *,
         label: str = "",
+        ttl_seconds: float | None = None,
     ) -> BudgetReservation:
-        """Atomically verify remaining headroom and debit a pre-flight reservation."""
+        """Atomically verify remaining headroom and debit a pre-flight reservation.
+
+        ``ttl_seconds`` overrides the tracker's reservation TTL for this
+        hold only. Expired holds are swept first, so budget locked by a
+        hung call is reclaimed before the headroom check.
+        """
+        if ttl_seconds is not None and ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive")
         est_tokens = max(0, int(estimated_tokens))
         est_cost = max(0.0, float(estimated_cost_usd))
+        ttl = ttl_seconds if ttl_seconds is not None else self.reservation_ttl_seconds
 
-        with self._lock:
-            projected_tokens = self.total_tokens + self.reserved_tokens + est_tokens
-            if self.max_tokens is not None and projected_tokens > self.max_tokens:
-                raise BudgetExceededError(
-                    f"Token budget exceeded on pre-flight reserve: {projected_tokens} "
-                    f"(committed={self.total_tokens}, reserved={self.reserved_tokens}, "
-                    f"requested={est_tokens}) > {self.max_tokens} ceiling."
+        expired: list[BudgetReservation] = []
+        try:
+            with self._lock:
+                expired = self._sweep_expired_locked()
+                projected_tokens = self.total_tokens + self.reserved_tokens + est_tokens
+                if self.max_tokens is not None and projected_tokens > self.max_tokens:
+                    raise BudgetExceededError(
+                        f"Token budget exceeded on pre-flight reserve: {projected_tokens} "
+                        f"(committed={self.total_tokens}, reserved={self.reserved_tokens}, "
+                        f"requested={est_tokens}) > {self.max_tokens} ceiling."
+                    )
+
+                projected_cost = self.total_cost_usd + self.reserved_cost_usd + est_cost
+                if self.max_cost_usd is not None and projected_cost > self.max_cost_usd + 1e-12:
+                    raise BudgetExceededError(
+                        f"Cost budget exceeded on pre-flight reserve: ${projected_cost:.4f} "
+                        f"(committed=${self.total_cost_usd:.4f}, reserved=${self.reserved_cost_usd:.4f}, "
+                        f"requested=${est_cost:.4f}) > ${self.max_cost_usd:.4f} ceiling."
+                    )
+
+                reservation = BudgetReservation(
+                    reservation_id=uuid.uuid4().hex,
+                    tokens=est_tokens,
+                    cost_usd=est_cost,
+                    label=label,
+                    expires_at=(self._clock() + ttl) if ttl is not None else None,
                 )
+                self._active_reservations[reservation.reservation_id] = reservation
+                self.reserved_tokens += est_tokens
+                self.reserved_cost_usd += est_cost
+                return reservation
 
-            projected_cost = self.total_cost_usd + self.reserved_cost_usd + est_cost
-            if self.max_cost_usd is not None and projected_cost > self.max_cost_usd + 1e-12:
-                raise BudgetExceededError(
-                    f"Cost budget exceeded on pre-flight reserve: ${projected_cost:.4f} "
-                    f"(committed=${self.total_cost_usd:.4f}, reserved=${self.reserved_cost_usd:.4f}, "
-                    f"requested=${est_cost:.4f}) > ${self.max_cost_usd:.4f} ceiling."
+        finally:
+            self._emit_expired(expired)
+
+    def renew(
+        self,
+        reservation: BudgetReservation,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> BudgetReservation:
+        """Re-validate an in-flight hold before the governed call executes.
+
+        A hold can expire while a human approval is pending (the default
+        TTL is 300s; humans are slower). Without re-validation the call
+        would execute on a released hold and only fail at reconcile —
+        after its side effect, inviting a retry that executes twice.
+
+        Atomically: if the hold is still active, extend its expiry; if it
+        expired and was swept, re-reserve the same amount, raising
+        ``BudgetExceededError`` if the freed budget has since been taken
+        so the caller can deny *before* execution. Raises ``ValueError``
+        for a reservation that is not in flight (already refunded or
+        reconciled before expiry).
+        """
+        if ttl_seconds is not None and ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        ttl = ttl_seconds if ttl_seconds is not None else self.reservation_ttl_seconds
+        expired: list[BudgetReservation] = []
+        try:
+            with self._lock:
+                expired = self._sweep_expired_locked()
+                now = self._clock()
+                if reservation.reservation_id in self._active_reservations:
+                    renewed = replace(
+                        reservation,
+                        expires_at=(now + ttl) if ttl is not None else None,
+                    )
+                    self._active_reservations[reservation.reservation_id] = renewed
+                    return renewed
+                if reservation.expires_at is None or reservation.expires_at > now:
+                    raise ValueError("reservation is not active; cannot renew")
+                # Expired and swept: re-reserve the same amount or deny.
+                projected_tokens = (
+                    self.total_tokens + self.reserved_tokens + reservation.tokens
                 )
-
-            reservation = BudgetReservation(
-                reservation_id=uuid.uuid4().hex,
-                tokens=est_tokens,
-                cost_usd=est_cost,
-                label=label,
-            )
-            self._active_reservations[reservation.reservation_id] = reservation
-            self.reserved_tokens += est_tokens
-            self.reserved_cost_usd += est_cost
-            return reservation
+                if self.max_tokens is not None and projected_tokens > self.max_tokens:
+                    raise BudgetExceededError(
+                        f"Token budget exceeded on reservation renew: "
+                        f"{projected_tokens} > {self.max_tokens} ceiling."
+                    )
+                projected_cost = (
+                    self.total_cost_usd + self.reserved_cost_usd + reservation.cost_usd
+                )
+                if (
+                    self.max_cost_usd is not None
+                    and projected_cost > self.max_cost_usd + 1e-12
+                ):
+                    raise BudgetExceededError(
+                        f"Cost budget exceeded on reservation renew: "
+                        f"${projected_cost:.4f} > ${self.max_cost_usd:.4f} ceiling."
+                    )
+                renewed = replace(
+                    reservation,
+                    expires_at=(now + ttl) if ttl is not None else None,
+                )
+                self._active_reservations[reservation.reservation_id] = renewed
+                self.reserved_tokens += reservation.tokens
+                self.reserved_cost_usd += reservation.cost_usd
+                return renewed
+        finally:
+            self._emit_expired(expired)
 
     def _pop_reservation_locked(self, reservation: BudgetReservation) -> bool:
         """Remove an active reservation while holding self._lock (idempotent)."""
@@ -213,7 +374,12 @@ class BudgetTracker:
         if reservation is None:
             return False
         with self._lock:
-            return self._pop_reservation_locked(reservation)
+            expired = self._sweep_expired_locked()
+            released = self._pop_reservation_locked(reservation)
+        self._emit_expired(expired)
+        # False if it had already expired: hold was released by the sweep,
+        # so a late refund must not credit the budget a second time.
+        return released
 
     def refund(self, reservation: BudgetReservation | None) -> bool:
         """Refund an unspent reservation after a failed or cancelled call (alias for release)."""
@@ -226,15 +392,25 @@ class BudgetTracker:
         output_tokens: int,
         cost_usd: float = 0.0,
     ) -> None:
-        """Release reservation, commit actual consumption, and verify hard ceilings."""
-        with self._lock:
-            if reservation is not None:
-                self._pop_reservation_locked(reservation)
-            self._commit_and_check_locked(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cost_usd=cost_usd,
-            )
+        """Release reservation, commit actual consumption, and verify hard ceilings.
+
+        Safe after expiry: if the hold already expired and was swept, the
+        pop is a no-op and only actual consumption is committed — the
+        budget is never credited twice.
+        """
+        expired: list[BudgetReservation] = []
+        try:
+            with self._lock:
+                expired = self._sweep_expired_locked()
+                if reservation is not None:
+                    self._pop_reservation_locked(reservation)
+                self._commit_and_check_locked(
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cost_usd=cost_usd,
+                )
+        finally:
+            self._emit_expired(expired)
 
     def record_usage(
         self,
@@ -243,12 +419,17 @@ class BudgetTracker:
         cost_usd: float = 0.0,
     ) -> None:
         """Record token consumption and check against budget ceilings."""
-        with self._lock:
-            self._commit_and_check_locked(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cost_usd=cost_usd,
-            )
+        expired: list[BudgetReservation] = []
+        try:
+            with self._lock:
+                expired = self._sweep_expired_locked()
+                self._commit_and_check_locked(
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cost_usd=cost_usd,
+                )
+        finally:
+            self._emit_expired(expired)
 
 
 class StallDetector:

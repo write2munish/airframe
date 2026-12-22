@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from airframe.governance.circuit_breakers import (
     ApprovalRejectedError,
+    BudgetExceededError,
     HumanApprovalGate,
     StallDetector,
 )
@@ -55,19 +56,28 @@ class ToolRunner:
         tool_name: str,
         arguments: dict[str, Any] | None = None,
         allowed_tools: list[str] | None = None,
+        pre_execute_callback: Callable[[], None] | None = None,
     ) -> ToolExecutionResult:
         """Validate, govern, and execute a registered tool.
 
         Every outcome — ALLOW, DENY, approval rejection, error — is
         recorded as an audit span when a tracer is configured.
+        ``pre_execute_callback`` runs after approval, immediately before
+        invocation (e.g. to re-validate a budget hold that may have
+        expired while approval was pending); a ``BudgetExceededError``
+        from it denies the call before the tool runs.
         """
         if self.tracer is None:
-            return await self._execute(tool_name, arguments, allowed_tools)
+            return await self._execute(
+                tool_name, arguments, allowed_tools, pre_execute_callback
+            )
         with self.tracer.start_span(
             f"tool:{tool_name}", kind="tool", attributes={"tool": tool_name}
         ) as span:
             try:
-                result = await self._execute(tool_name, arguments, allowed_tools)
+                result = await self._execute(
+                    tool_name, arguments, allowed_tools, pre_execute_callback
+                )
             except ApprovalRejectedError as err:
                 span.set_attribute("decision", "DENY")
                 span.set_attribute("reason", str(err))
@@ -82,6 +92,7 @@ class ToolRunner:
         tool_name: str,
         arguments: dict[str, Any] | None = None,
         allowed_tools: list[str] | None = None,
+        pre_execute_callback: Callable[[], None] | None = None,
     ) -> ToolExecutionResult:
         args = dict(arguments or {})
         effective_allowed = allowed_tools if allowed_tools is not None else self.allowed_tools
@@ -144,6 +155,20 @@ class ToolRunner:
                     "but no approval_callback was configured."
                 )
             self.approval_gate.request_approval(action_text, self.approval_callback)
+
+        # 4b. Re-validate just before invocation: approval may have taken
+        # longer than a budget hold's TTL. Deny here, before any side
+        # effect, rather than failing at reconcile after execution.
+        if pre_execute_callback is not None:
+            try:
+                pre_execute_callback()
+            except BudgetExceededError as budget_err:
+                return ToolExecutionResult(
+                    tool_name=tool_name,
+                    success=False,
+                    error=str(budget_err),
+                    latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                )
 
         # 5. Invoke with coerced arguments
         try:

@@ -55,6 +55,9 @@ class Harness:
             tracer=tracer,
         )
         self.budget = budget
+        if budget is not None and tracer is not None and budget.tracer is None:
+            # So reservation-expiry events land in the same audit trace.
+            budget.tracer = tracer
         self.estimated_cost_usd = estimated_cost_usd
 
     async def call(self, name: str, arguments: dict[str, Any]) -> Any:
@@ -75,8 +78,17 @@ class Harness:
                         span.set_attribute("decision", "DENY")
                         span.set_attribute("reason", str(err))
                 raise GovernanceDenied(str(err)) from err
+        def renew_reservation() -> None:
+            # Approval may outlive the hold's TTL; re-validate (or
+            # re-reserve) immediately before execution so an expired
+            # hold denies before the side effect, not at reconcile.
+            if self.budget is not None and reservation is not None:
+                self.budget.renew(reservation)
+
         try:
-            result = await self.runner.execute(name, arguments)
+            result = await self.runner.execute(
+                name, arguments, pre_execute_callback=renew_reservation
+            )
         except ApprovalRejectedError as err:
             if self.budget is not None:
                 self.budget.refund(reservation)

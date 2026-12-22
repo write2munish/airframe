@@ -251,6 +251,11 @@ class Harness:
 
     async def call(self, name: str, arguments: dict[str, Any]) -> Any:
         """Execute a registered tool through the full pipeline."""
+        if self.tracer is not None:
+            # Write-check the audit trace before reserving budget or
+            # executing: on a read-only filesystem this fails closed
+            # before any side effect instead of after it (#63).
+            self.tracer.ensure_writable()
         reservation = None
         if self.budget is not None and self.estimated_cost_usd > 0:
             try:

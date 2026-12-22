@@ -6,6 +6,8 @@ All notable changes to Airframe are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
 ### Changed
 - Developer front door: README/API lead with a 12-line `Harness`
   example; `allowed_tools` is required (`[]` denies everything,
@@ -28,6 +30,16 @@ All notable changes to Airframe are documented here. The format follows
   `errors.py`/`budget.py`/`approval.py` (circuit_breakers shim kept).
 
 ### Fixed
+- Rule and audit failure (#63): an `ApprovalRule` argument that is
+  present but unreadable as a number (`"99999x"`, a dict/list from an
+  untyped/`Any`/`str` parameter) now requires approval instead of
+  skipping the rule; delegation ceilings and step-up thresholds
+  already failed closed on the same shape. An unwritable audit
+  trace (read-only filesystem, containers/serverless) now fails
+  closed before execution — `AuditWriteError` naming the trace path
+  and the `trace=False` opt-out — instead of erroring after the
+  side effect and inviting a retry to run the tool twice. The
+  trace default is unchanged.
 - Pending-fixes sweep (#61): `Decimal`/`Fraction` amounts can no
   longer bypass `ApprovalRule`, delegation ceilings or step-up
   thresholds (Decimal NaN/Infinity fail closed); default-on tracing
@@ -97,6 +109,11 @@ All notable changes to Airframe are documented here. The format follows
   re-validates the hold (`budget.renew(...)`) after approval and
   immediately before execution, so a slow approval past the TTL denies
   before the side effect instead of failing at reconcile.
+- Runnable examples for the new surface:
+  `examples/budget_reservation_expiry.py` (hung hold expires, audit
+  span) and `examples/developer_front_door.py` (`harness.check`
+  dry-run, `@govern(requires_approval=True)`, `GovernanceDenied.kind`
+  handling, `harness.langgraph(...)` adapter constructor).
 
 ## [0.3.0] - 2026-12-21
 

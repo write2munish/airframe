@@ -140,7 +140,14 @@ class ApprovalRule:
             return True
         coerced = _coerce_amount(value)
         if coerced is None:
-            return False
+            # Present but unreadable as a number ("99999x", a dict, a
+            # list from an untyped/Any/str parameter): it cannot prove
+            # it is under the threshold, so require approval instead
+            # of waving it past the rule (#63). None (absent amount)
+            # and bool (never an amount, #61) keep their semantics.
+            if value is None or isinstance(value, bool):
+                return False
+            return self.gt is not None or self.lt is not None
         value = coerced
         # Magnitude binds for gt thresholds (#57): a -20000 refund is
         # as consequential as +20000 and must not slip under a

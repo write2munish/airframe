@@ -44,7 +44,25 @@ budget.refund(reservation)                     # failed call: budget restored
 
 Reservations are atomic under concurrency — parallel agents cannot
 overshoot the ceiling. Overshoot raises `BudgetExceededError` at
-reserve time, before money is spent. See
+reserve time, before money is spent.
+
+Reservations expire: a hold not reconciled or refunded within
+`reservation_ttl_seconds` (default 300, `None` disables, per-hold
+override via `reserve(..., ttl_seconds=...)`) is released back to the
+budget on the next reserve/check — no background thread, so a hung
+call cannot lock budget forever. Expiry emits a
+`budget:reservation_expired` audit span when a tracer is configured
+(`BudgetTracker(..., tracer=...)`, or automatically via `Harness`),
+and `on_reservation_expired=` receives the expired reservation.
+Late `reconcile`/`refund` after expiry is safe and idempotent: only
+actual consumption is committed, the budget is never credited twice.
+Because approval can outlive the TTL, `Harness` re-validates the hold
+immediately before execution via `budget.renew(reservation)`: an active
+hold is extended, an expired hold is re-reserved, and if the freed
+budget has been taken the call is denied before its side effect rather
+than failing at reconcile after execution.
+`budget.sweep_expired()` forces a sweep and returns what it released.
+See
 [ADR 0002](adr/0002-budget-concurrency-model.md) and
 [`examples/budget_and_traces.py`](../examples/budget_and_traces.py).
 

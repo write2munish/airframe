@@ -147,8 +147,8 @@ def _typed_harness() -> tuple[Harness, dict]:
     def f_uuid(uid: UUID = UUID(int=1)) -> UUID:
         return uid
 
-    fns = {n: locals()[n] for n in
-           ("f_literal", "f_enum", "f_dt", "f_dec", "f_uuid")}
+    fns = {"f_literal": f_literal, "f_enum": f_enum, "f_dt": f_dt,
+           "f_dec": f_dec, "f_uuid": f_uuid}
     return harness, fns
 
 

@@ -762,7 +762,8 @@ class HumanApprovalGate:
         command_or_action: str,
         arguments: dict[str, Any] | None = None,
     ) -> bool:
-        """True if the action name is sensitive or an ApprovalRule matches.
+        """True if the action name is sensitive, an ApprovalRule matches,
+        or the step-up auth threshold is crossed.
 
         ``command_or_action`` is the tool/action name. For backwards
         compatibility a full action string is accepted, but only its
@@ -777,8 +778,41 @@ class HumanApprovalGate:
             if re.search(pattern, normalised, flags=re.IGNORECASE):
                 return True
         if arguments is not None:
-            return any(rule.matches(name, arguments) for rule in self.rules)
+            if any(rule.matches(name, arguments) for rule in self.rules):
+                return True
+            return self._step_up_triggered(arguments)
         return False
+
+    def _step_up_triggered(self, arguments: dict[str, Any]) -> bool:
+        """True when the auth-method amount threshold demands approval.
+
+        The threshold is a trigger, not just a validator: a gate
+        configured with only ``allowed_auth_methods`` +
+        ``auth_method_amount_threshold`` (no ApprovalRule, tool name
+        not sensitive) must still stop a high-value call, or "above
+        10,000 only strong methods approve" approves nothing at all.
+        Magnitude binds, so a negative amount cannot slip under.
+        An amount-like argument that is present but unverifiable
+        (non-finite, unparseable) cannot prove it is below the
+        threshold, so it triggers too; no amount argument at all
+        does not — a balance check is not a high-value call.
+        """
+        if (
+            self.allowed_auth_methods is None
+            or self.auth_method_amount_threshold is None
+        ):
+            return False
+        amount = self._call_amount(self.auth_method_amount_argument, arguments)
+        if amount is not None:
+            return abs(amount) > self.auth_method_amount_threshold
+        names = (
+            (self.auth_method_amount_argument,)
+            if self.auth_method_amount_argument
+            else _AMOUNT_ARGUMENTS
+        )
+        return any(
+            name in arguments and arguments[name] is not None for name in names
+        )
 
     def request_approval(
         self,
@@ -846,7 +880,10 @@ class HumanApprovalGate:
                 amount = self._call_amount(
                     self.auth_method_amount_argument, arguments
                 )
-                if amount is None or amount > self.auth_method_amount_threshold:
+                if (
+                    amount is None
+                    or abs(amount) > self.auth_method_amount_threshold
+                ):
                     narrow(self.allowed_auth_methods)
         if tool_name is not None:
             for rule in self.rules:
@@ -872,7 +909,8 @@ class HumanApprovalGate:
                 f"Approval denied before execution: {reason}", decision=decision
             )
 
-        if self.require_identity and not (decision.approver or "").strip():
+        approver = decision.approver if isinstance(decision.approver, str) else ""
+        if self.require_identity and not approver.strip():
             deny("gate requires an identified approver, decision names none")
 
         # A non-finite amount compares False against every ceiling and
@@ -908,7 +946,11 @@ class HumanApprovalGate:
 
         required_methods = decision.required_auth_methods
         if required_methods is not None:
-            presented = (decision.auth_method or "").strip().lower()
+            presented = (
+                decision.auth_method.strip().lower()
+                if isinstance(decision.auth_method, str)
+                else ""
+            )
             required_text = ", ".join(required_methods) or "(none — conflicting allowlists)"
             if not presented:
                 deny(
@@ -952,7 +994,7 @@ class HumanApprovalGate:
                     f"{delegation.max_amount} but no amount argument could be "
                     "verified for this call; denying fail-closed"
                 )
-            elif amount > delegation.max_amount:
+            elif abs(amount) > delegation.max_amount:
                 deny(
                     f"amount {amount} exceeds delegation ceiling "
                     f"{delegation.max_amount}"
@@ -996,6 +1038,7 @@ class HumanApprovalGate:
             return None
         # Auto-detection can match several amount-like arguments (a
         # small ``amount`` fee beside a large ``amount_inr`` principal).
-        # The ceiling must bind the largest of them, never whichever
-        # name happens to be checked first.
-        return max(amounts)
+        # The ceiling must bind the largest of them by magnitude,
+        # never whichever name happens to be checked first, and a
+        # negative principal must not hide behind a small positive fee.
+        return max(amounts, key=abs)

@@ -226,3 +226,57 @@ def test_invalid_allowlist_config_rejected():
     with pytest.raises(ValueError, match="at least one method"):
         ApprovalRule("refund_payment", "amount_inr", gt=1,
                      allowed_auth_methods=[])
+
+
+def test_step_up_threshold_triggers_approval_without_a_rule():
+    # The docs snippet configures the gate alone — no ApprovalRule,
+    # and refund_payment is not a sensitive name. The threshold must
+    # still stop a high-value call, or step-up auth approves nothing.
+    gate = HumanApprovalGate(
+        allowed_auth_methods=STRONG,
+        auth_method_amount_threshold=10_000,
+        _clock=lambda: NOW,
+    )
+    refund, calls = make_harness(lambda _a: decision("sms_otp"), gate=gate)
+    with pytest.raises(GovernanceDenied, match="not allowed"):
+        refund("a", 20_000)
+    assert calls == []
+    refund2, calls2 = make_harness(lambda _a: decision("passkey"), gate=gate)
+    assert refund2("a", 20_000)["refunded"] == 20_000
+    assert calls2 == [20_000]
+    # Below the threshold no approval is demanded at all.
+    refund3, calls3 = make_harness(lambda _a: decision("sms_otp"), gate=gate)
+    assert refund3("a", 8_000)["refunded"] == 8_000
+    assert calls3 == [8_000]
+
+
+def test_negative_amount_cannot_slip_under_threshold_or_ceiling():
+    # A negative refund is a charge: magnitude binds, sign does not
+    # exempt. Covers the step-up trigger and the delegation ceiling.
+    gate = HumanApprovalGate(
+        allowed_auth_methods=STRONG,
+        auth_method_amount_threshold=10_000,
+        _clock=lambda: NOW,
+    )
+    refund, calls = make_harness(lambda _a: decision("sms_otp"), gate=gate)
+    with pytest.raises(GovernanceDenied, match="not allowed"):
+        refund("a", -20_000)
+    assert calls == []
+    refund2, calls2 = make_harness(
+        lambda _a: decision("passkey", ceiling=10_000), gate=gate
+    )
+    with pytest.raises(GovernanceDenied, match="exceeds delegation ceiling"):
+        refund2("a", -20_000)
+    assert calls2 == []
+
+
+def test_non_string_auth_method_denies_instead_of_crashing():
+    refund, calls = make_harness(
+        lambda _a: ApprovalDecision(
+            approver="munish", auth_method=123,  # type: ignore[arg-type]
+            authenticated_at=NOW - 20,
+        )
+    )
+    with pytest.raises(GovernanceDenied, match="no auth_method"):
+        refund("a", 20_000)
+    assert calls == []

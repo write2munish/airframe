@@ -74,9 +74,11 @@ with `require_identity=True` — approvals naming no approver.
 Freshness is not strength: a fresh SMS OTP is still not a passkey.
 `allowed_auth_methods` ranks methods, optionally as step-up auth
 above `auth_method_amount_threshold` (amount auto-detected like the
-delegation ceiling, binding the largest amount-like argument; an
-unverifiable amount cannot prove it is below the threshold, so the
-allowlist applies). A matching
+delegation ceiling, binding the largest amount-like argument by
+magnitude, so a negative amount cannot slip under; an unverifiable
+amount cannot prove it is below the threshold, so the allowlist
+applies). The threshold is also a trigger: crossing it demands
+approval even with no `ApprovalRule` and a non-sensitive tool name. A matching
 `ApprovalRule(..., allowed_auth_methods={...})` narrows further —
 gate and rule allowlists intersect. Method names compare
 case-insensitively. When an allowlist applies, an approval with no

@@ -8,6 +8,13 @@ All notable changes to Airframe are documented here. The format follows
 
 ## [0.4.0] - 2026-12-22
 
+### Security
+- Approval/budget bypass fixes for crafted amount values, empty
+  allowlist, typed-param validation, trace value leakage, and audit
+  failure after execution. Affected: < 0.4.0. See
+  [security advisories](https://github.com/write2munish/airframe/security/advisories)
+  and upgrade: `pip install --upgrade airframe-harness`.
+
 ### Changed
 - Developer front door: README/API lead with a 12-line `Harness`
   example; `allowed_tools` is required (`[]` denies everything,

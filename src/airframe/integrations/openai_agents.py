@@ -10,7 +10,7 @@ before execution, with denials returned to the agent as tool results.
     tools = govern_tools(
         [get_balance, refund_payment],
         allowed_tools=["get_balance"],
-        approval_callback=lambda action: False,
+        approval_callback=lambda request: False,
     )
     agent = Agent(name="payments", tools=tools)
 """
@@ -19,9 +19,14 @@ from __future__ import annotations
 
 import contextvars
 import json
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
-from airframe.governance import ApprovalDecision, BudgetTracker, HumanApprovalGate
+from airframe.governance import (
+    ApprovalDecision,
+    ApprovalRequest,
+    BudgetTracker,
+    HumanApprovalGate,
+)
 from airframe.harness import GovernanceDenied, Harness
 from airframe.telemetry import AirframeTracer
 
@@ -37,12 +42,13 @@ _current_ctx: contextvars.ContextVar[Any] = contextvars.ContextVar(
 
 def govern_tools(
     tools: list[Any],
-    allowed_tools: list[str],
-    approval_callback: Callable[[str], bool | ApprovalDecision] | None = None,
+    allowed_tools: list[str] | None = None,
+    harness: Harness | None = None,
+    approval_callback: Callable[[ApprovalRequest], bool | ApprovalDecision] | None = None,
     budget: BudgetTracker | None = None,
     estimated_cost_usd: float = 0.0,
     approval_gate: HumanApprovalGate | None = None,
-    tracer: AirframeTracer | None = None,
+    tracer: AirframeTracer | Literal[False] | None = None,
 ) -> list[Any]:
     """Return governed copies of OpenAI Agents SDK function tools.
 
@@ -54,14 +60,17 @@ def govern_tools(
     except ImportError as exc:
         raise ImportError(_INSTALL_HINT) from exc
 
-    harness = Harness(
-        allowed_tools=allowed_tools,
-        approval_gate=approval_gate,
-        approval_callback=approval_callback or (lambda _action: False),
-        budget=budget,
-        estimated_cost_usd=estimated_cost_usd,
-        tracer=tracer,
-    )
+    if harness is None:
+        if allowed_tools is None:
+            raise ValueError("allowed_tools is required (or pass harness=)")
+        harness = Harness(
+            allowed_tools=allowed_tools,
+            approval_gate=approval_gate,
+            approval_callback=approval_callback or (lambda _action: False),
+            budget=budget,
+            estimated_cost_usd=estimated_cost_usd,
+            tracer=tracer,
+        )
 
     def make_governed(tool: Any) -> Any:
         original_invoke = tool.on_invoke_tool
@@ -82,7 +91,7 @@ def govern_tools(
             try:
                 return await harness.call(tool.name, arguments)
             except GovernanceDenied as err:
-                return f"DENIED by Airframe governance: {err}"
+                return f"DENIED by Airframe governance [{err.reason_code.value}]: {err}"
             finally:
                 _current_ctx.reset(token)
 

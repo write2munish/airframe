@@ -52,39 +52,26 @@ model can talk its way past is not a limit.
 
 ## 🚀 Use it
 
-Python 3.10+. Plain callables, governed:
+Python 3.10+. One harness: allowlist, approval, budget, audit trace.
 
 ```python
-import asyncio
-from airframe import BudgetExceededError, BudgetTracker, HumanApprovalGate, ToolRegistry, ToolRunner
+from airframe import ApprovalRule, BudgetTracker, Harness, HumanApprovalGate
 
-def get_balance(account_id: str) -> dict:
-    """Read an account balance."""
-    return {"account_id": account_id, "balance_inr": 12500}
+harness = Harness(
+    allowed_tools=["get_balance", "refund_payment"],   # required; [] denies all
+    approval_gate=HumanApprovalGate(rules=[ApprovalRule("refund_payment", "amount_inr", gt=5000)]),
+    approval_callback=lambda request: False,           # request.tool / .arguments
+    budget=BudgetTracker(max_cost_usd=1.00), estimated_cost_usd=0.05)
 
-def refund_payment(account_id: str, amount_inr: float) -> dict:
-    """Issue a refund. Registered, but not allowlisted below."""
-    return {"refunded_inr": amount_inr}
-
-async def main():
-    registry = ToolRegistry()
-    registry.register(get_balance)
-    registry.register(refund_payment)
-    runner = ToolRunner(registry=registry, allowed_tools=["get_balance"],
-                        approval_gate=HumanApprovalGate(),
-                        approval_callback=lambda _action: False)
-    print(await runner.execute("get_balance", {"account_id": "acct_42"}))
-    # ALLOW: success=True, balance returned
-    print(await runner.execute("refund_payment",
-                               {"account_id": "acct_42", "amount_inr": 99999}))
-    # DENY: success=False, "Disallowed tool 'refund_payment' invoked"
-    try:
-        BudgetTracker(max_cost_usd=1.00).reserve(estimated_cost_usd=25.00)
-    except BudgetExceededError:
-        print("DENY: budget ceiling, before any spend")
-
-asyncio.run(main())
+@harness.govern
+def refund_payment(account_id: str, amount_inr: float) -> dict: ...
+# <=5000 runs; >5000 needs a human; denials raise GovernanceDenied(kind=...)
 ```
+
+Dry-run policy without executing: `harness.check("refund_payment", {...})`
+returns the decision and reason. Audit tracing is on by default
+(local JSONL, `airframe trace`); `trace=False` disables it.
+`@harness.govern(requires_approval=True)` always pauses for a human.
 
 Or mount it on LangGraph tools you already have
 (`pip install 'airframe-harness[langgraph]'`):
@@ -95,13 +82,16 @@ from airframe.integrations.langgraph import govern_tools
 tools = govern_tools(
     [get_balance, refund_payment],          # your LangChain tools
     allowed_tools=["get_balance"],          # refund is denied before execution
-    approval_callback=lambda action: False, # human says no to destructive tools
+    approval_callback=lambda request: False, # human says no
 )
 # hand `tools` to ToolNode / bind_tools as usual
 ```
 
-Optional extras: `airframe-harness[pii]` (Presidio redaction),
-`airframe-harness[langgraph]`.
+Optional extras: `airframe-harness[pii]`, `[langgraph]`, `[mcp]`,
+`[openai-agents]`, `[crewai]`, `[otel]`, or `[all]` for everything.
+Mount the same harness on a framework with `harness.langgraph(tools)`,
+`harness.crewai(tools)`, `harness.openai_agents(tools)`,
+`harness.mcp(session)` — one policy, one trace, no repeated kwargs.
 
 ### OpenTelemetry
 
@@ -116,7 +106,7 @@ from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
-from airframe.telemetry import AirframeTracer
+from airframe import AirframeTracer
 
 os.environ["AIRFRAME_OTEL"] = "1"
 os.environ.setdefault("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
@@ -203,7 +193,7 @@ synchronous (durable pause/resume is roadmap). Starter issues track each item.
 ```bash
 git clone https://github.com/write2munish/airframe.git
 cd airframe
-pip install -e ".[dev,langgraph,pii]"
+pip install -e ".[dev,langgraph,pii,mcp,otel,openai-agents,crewai]"  # same extras CI installs
 python -m spacy download en_core_web_sm   # PII tests/example only
 pytest tests/unit -v
 ruff check --select E4,E7,E9,F,I src tests examples

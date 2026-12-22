@@ -1,33 +1,41 @@
-"""Governance, circuit breakers, and safety controls."""
+"""Governance: errors/denials, budget gating, approval gate."""
 
-from airframe.governance.circuit_breakers import (
+from airframe.governance.approval import (
     ApprovalDecision,
-    ApprovalRejectedError,
     ApprovalRule,
-    BudgetExceededError,
+    Delegation,
+    HumanApprovalGate,
+)
+from airframe.governance.budget import (
+    Budget,
     BudgetReservation,
     BudgetTracker,
-    Delegation,
-    GovernanceError,
-    HumanApprovalGate,
-    RecursionDepthExceededError,
-    RecursionLimiter,
-    StallDetectedError,
     StallDetector,
+)
+from airframe.governance.errors import (
+    ALLOW_ALL_TOOLS,
+    ApprovalRejectedError,
+    ApprovalRequest,
+    BudgetExceededError,
+    DenialReason,
+    GovernanceError,
+    StallDetectedError,
 )
 
 __all__ = [
+    "ALLOW_ALL_TOOLS",
     "ApprovalDecision",
     "ApprovalRejectedError",
+    "ApprovalRequest",
     "ApprovalRule",
+    "Budget",
     "BudgetExceededError",
     "BudgetReservation",
     "BudgetTracker",
     "Delegation",
+    "DenialReason",
     "GovernanceError",
     "HumanApprovalGate",
-    "RecursionDepthExceededError",
-    "RecursionLimiter",
     "StallDetectedError",
     "StallDetector",
 ]

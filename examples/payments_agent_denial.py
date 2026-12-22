@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import asyncio
 
-from airframe.governance import (
+from airframe import (
     ApprovalRejectedError,
     BudgetExceededError,
     BudgetTracker,
     HumanApprovalGate,
+    ToolRegistry,
+    ToolRunner,
 )
-from airframe.tools import ToolRegistry, ToolRunner
 
 
 def get_balance(account_id: str) -> dict[str, object]:

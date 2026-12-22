@@ -1,41 +1,85 @@
 """Airframe: the governance harness for AI agents.
 
-One import for the governance surface::
+The front door is ``Harness``::
 
-    from airframe import ToolRegistry, ToolRunner, BudgetTracker, HumanApprovalGate
+    from airframe import Harness, HumanApprovalGate, ApprovalRule, BudgetTracker
+
+Everything documented in docs/API.md is importable from here unless
+an adapter submodule path is shown (``airframe.integrations.*``).
 """
 
 from airframe.governance import (
+    ALLOW_ALL_TOOLS,
     ApprovalDecision,
     ApprovalRejectedError,
+    ApprovalRequest,
     ApprovalRule,
+    Budget,
     BudgetExceededError,
     BudgetTracker,
     Delegation,
+    DenialReason,
     GovernanceError,
     HumanApprovalGate,
+    StallDetector,
 )
-from airframe.harness import GovernanceDenied, Harness
-from airframe.sensors import PresidioPIISensor, Sensor, SensorPipeline, SensorResult
-from airframe.tools import ToolRegistry, ToolRunner
+from airframe.guards import ExecutableGuard, GuardViolationError, PayloadBounds
+from airframe.harness import GovernanceDecision, GovernanceDenied, Harness
+from airframe.sensors import (
+    ExitCodeSensor,
+    JudgeRubric,
+    KeywordSensor,
+    ModelJudgeSensor,
+    PresidioPIISensor,
+    PythonASTSensor,
+    RegexSensor,
+    SchemaSensor,
+    Sensor,
+    SensorPipeline,
+    SensorResult,
+    TokenOverlapSensor,
+    ToolCallValidatorSensor,
+)
+from airframe.telemetry import AirframeTracer
+from airframe.tools import ToolExecutionResult, ToolRegistry, ToolRunner
 
 __version__ = "0.3.0"
 
 __all__ = [
+    "ALLOW_ALL_TOOLS",
+    "AirframeTracer",
     "ApprovalDecision",
     "ApprovalRejectedError",
+    "ApprovalRequest",
     "ApprovalRule",
+    "Budget",
     "BudgetExceededError",
     "BudgetTracker",
     "Delegation",
+    "DenialReason",
+    "ExecutableGuard",
+    "ExitCodeSensor",
+    "GovernanceDecision",
     "GovernanceDenied",
     "GovernanceError",
+    "GuardViolationError",
     "Harness",
     "HumanApprovalGate",
+    "JudgeRubric",
+    "KeywordSensor",
+    "ModelJudgeSensor",
+    "PayloadBounds",
     "PresidioPIISensor",
+    "PythonASTSensor",
+    "RegexSensor",
+    "SchemaSensor",
     "Sensor",
     "SensorPipeline",
     "SensorResult",
+    "StallDetector",
+    "TokenOverlapSensor",
+    "ToolCallValidatorSensor",
+    "ToolExecutionResult",
     "ToolRegistry",
     "ToolRunner",
     "__version__",

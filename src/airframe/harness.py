@@ -2,64 +2,222 @@
 
 reserve -> allowlist -> approval -> execute -> reconcile/refund -> trace
 
-LangGraph, MCP and future adapters wrap their tools with a Harness
-instead of re-implementing governance per framework.
+This is the front door::
+
+    harness = Harness(
+        allowed_tools=["get_balance", "refund_payment"],
+        approval_gate=HumanApprovalGate(
+            rules=[ApprovalRule("refund_payment", "amount_inr", gt=5000)]),
+        approval_callback=lambda request: False,   # request.tool/.arguments
+        budget=BudgetTracker(max_cost_usd=1.00),
+        estimated_cost_usd=0.05,
+    )
+
+    @harness.govern
+    def get_balance(account_id: str) -> dict: ...
+
+Fail-closed defaults: ``allowed_tools`` is required — an explicit
+list (``[]`` denies everything) or the ``ALLOW_ALL_TOOLS`` sentinel.
+Audit tracing is on by default (``trace=True``, local JSONL under
+``.airframe/traces``); pass ``trace=False`` to disable explicitly.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import inspect
-from typing import Any, Callable
+import math
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal
 
 from airframe.governance import (
     ApprovalDecision,
     ApprovalRejectedError,
+    ApprovalRequest,
     BudgetExceededError,
     BudgetTracker,
+    DenialReason,
     HumanApprovalGate,
+    StallDetector,
 )
+from airframe.governance.errors import _AllowAllTools
 from airframe.telemetry import AirframeTracer
 from airframe.tools import ToolRegistry, ToolRunner
 
 
 class GovernanceDenied(Exception):
-    """A governed call was denied before execution; reason in message."""
+    """A governed call was denied before execution.
 
-
-class Harness:
-    """Govern any callable tools through one pipeline.
-
-    >>> harness = Harness(allowed_tools=["get_balance"],
-    ...                   approval_callback=lambda action: False,
-    ...                   budget=BudgetTracker(max_cost_usd=1.00),
-    ...                   estimated_cost_usd=0.05)
-    >>> governed = harness.wrap(get_balance)
+    Structured: ``kind``/``reason_code`` (a :class:`DenialReason`),
+    ``reason``, ``trace_id``, ``tool`` and ``arguments`` — never
+    string-match the message.
     """
 
     def __init__(
         self,
-        allowed_tools: list[str] | None = None,
+        message: str,
+        reason_code: DenialReason | None = None,
+        tool: str | None = None,
+        arguments: dict[str, Any] | None = None,
+        *,
+        kind: DenialReason | None = None,
+        trace_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        # One denial type: kind (alias reason_code), reason, trace_id.
+        self.kind = kind or reason_code or DenialReason.APPROVAL_REJECTED
+        self.reason_code = self.kind
+        self.reason = message
+        self.trace_id = trace_id
+        self.tool = tool
+        self.arguments = dict(arguments or {})
+
+
+@dataclass(frozen=True)
+class GovernanceDecision:
+    """Dry-run verdict from ``Harness.check`` — nothing executed."""
+
+    tool: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+    allowed: bool = False
+    requires_approval: bool = False
+    reason_code: DenialReason | None = None
+    reason: str = ""
+
+
+def run_sync(coro_factory: Callable[[], Any]) -> Any:
+    """Run a coroutine from sync code, even inside a running loop.
+
+    Notebooks and FastAPI handlers already have a loop, where
+    ``asyncio.run`` crashes; there the coroutine runs on a helper
+    thread (context preserved) and its result/exception propagates.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro_factory())
+    result: dict[str, Any] = {}
+    ctx = contextvars.copy_context()
+
+    def _thread() -> None:
+        try:
+            result["value"] = asyncio.run(coro_factory())
+        except BaseException as err:  # propagate to the calling thread
+            result["error"] = err
+
+    thread = threading.Thread(target=lambda: ctx.run(_thread))
+    thread.start()
+    thread.join()
+    if "error" in result:
+        raise result["error"]
+    return result.get("value")
+
+
+class Harness:
+    """Govern any callable tools through one pipeline (see module doc)."""
+
+    def __init__(
+        self,
+        allowed_tools: list[str] | _AllowAllTools,
         approval_gate: HumanApprovalGate | None = None,
-        approval_callback: Callable[[str], bool | ApprovalDecision] | None = None,
+        approval_callback: Callable[[ApprovalRequest], bool | ApprovalDecision] | None = None,
         budget: BudgetTracker | None = None,
         estimated_cost_usd: float = 0.0,
-        tracer: AirframeTracer | None = None,
+        tracer: AirframeTracer | Literal[False] | None = None,
+        stall_detector: StallDetector | None = None,
+        trace: bool | AirframeTracer = True,
     ) -> None:
+        if allowed_tools is None:
+            raise ValueError(
+                "allowed_tools is required: pass an explicit list "
+                "([] denies everything) or ALLOW_ALL_TOOLS"
+            )
+        if not math.isfinite(estimated_cost_usd) or estimated_cost_usd < 0:
+            raise ValueError("estimated_cost_usd must be finite and >= 0")
         self.registry = ToolRegistry()
+        self._approval_required_tools: set[str] = set()
+        # Audit on by default (trace=True); explicit opt-out only.
+        if tracer is not None:
+            resolved_tracer = None if tracer is False else tracer
+        elif trace is False:
+            resolved_tracer = None
+        elif isinstance(trace, AirframeTracer):
+            resolved_tracer = trace
+        else:
+            resolved_tracer = AirframeTracer()
+        self.tracer = resolved_tracer
         self.runner = ToolRunner(
             registry=self.registry,
             allowed_tools=allowed_tools,
             approval_gate=approval_gate,
             approval_callback=approval_callback,
-            tracer=tracer,
+            tracer=resolved_tracer,
+            stall_detector=stall_detector,
+            approval_required_tools=self._approval_required_tools,
         )
         self.budget = budget
-        if budget is not None and tracer is not None and budget.tracer is None:
+        if budget is not None and resolved_tracer is not None and budget.tracer is None:
             # So reservation-expiry events land in the same audit trace.
-            budget.tracer = tracer
+            budget.tracer = resolved_tracer
         self.estimated_cost_usd = estimated_cost_usd
+
+    def check(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> GovernanceDecision:
+        """Dry-run policy for a call: decision + reason, no execution,
+        no budget reserved, approval callback not invoked."""
+        args = dict(arguments or {})
+
+        def deny(
+            code: DenialReason, reason: str, approval: bool = False
+        ) -> GovernanceDecision:
+            return GovernanceDecision(
+                tool=name, arguments=args, allowed=False,
+                requires_approval=approval, reason_code=code, reason=reason,
+            )
+
+        allowed = self.runner.allowed_tools
+        if isinstance(allowed, list) and name not in allowed:
+            return deny(
+                DenialReason.NOT_ALLOWLISTED,
+                f"Disallowed tool '{name}' invoked. Allowed: {list(allowed)}",
+            )
+        if name not in self.registry:
+            return deny(
+                DenialReason.TOOL_NOT_FOUND, f"Tool '{name}' is not registered."
+            )
+        reg_tool = self.registry.get(name)
+        try:
+            call_kwargs = reg_tool.args_model(**args).model_dump()
+        except Exception as err:
+            return deny(DenialReason.VALIDATION_ERROR, f"ValidationError: {err}")
+        if (
+            self.budget is not None
+            and self.estimated_cost_usd > 0
+            and self.budget.remaining_cost_usd is not None
+            and self.estimated_cost_usd > self.budget.remaining_cost_usd
+        ):
+            return deny(
+                DenialReason.BUDGET_EXCEEDED,
+                f"Cost budget exceeded: estimated ${self.estimated_cost_usd:.4f} "
+                f"> remaining ${self.budget.remaining_cost_usd:.4f}.",
+            )
+        gate = self.runner.approval_gate
+        if name in self._approval_required_tools or gate.requires_approval(
+            name, call_kwargs
+        ):
+            return deny(
+                DenialReason.APPROVAL_REQUIRED,
+                f"'{name}' requires human approval before execution.",
+                approval=True,
+            )
+        return GovernanceDecision(
+            tool=name, arguments=call_kwargs, allowed=True,
+            reason="allowlisted, within budget, no approval required",
+        )
 
     async def call(self, name: str, arguments: dict[str, Any]) -> Any:
         """Execute a registered tool through the full pipeline."""
@@ -78,7 +236,17 @@ class Harness:
                     ) as span:
                         span.set_attribute("decision", "DENY")
                         span.set_attribute("reason", str(err))
-                raise GovernanceDenied(str(err)) from err
+                        span.set_attribute(
+                            "reason_code", DenialReason.BUDGET_EXCEEDED.value
+                        )
+                raise GovernanceDenied(
+                    str(err),
+                    kind=DenialReason.BUDGET_EXCEEDED,
+                    tool=name,
+                    arguments=arguments,
+                    trace_id=self.tracer.trace_id if self.tracer else None,
+                ) from err
+
         def renew_reservation() -> None:
             # Approval may outlive the hold's TTL; re-validate (or
             # re-reserve) immediately before execution so an expired
@@ -93,7 +261,11 @@ class Harness:
         except ApprovalRejectedError as err:
             if self.budget is not None:
                 self.budget.refund(reservation)
-            raise GovernanceDenied(str(err)) from err
+            raise GovernanceDenied(
+                str(err), kind=err.reason_code,
+                tool=name, arguments=arguments,
+                trace_id=self.tracer.trace_id if self.tracer else None,
+            ) from err
         except BaseException:
             # CancelledError, StallDetectedError, anything: never leak.
             if self.budget is not None:
@@ -102,7 +274,13 @@ class Harness:
         if not result.success:
             if self.budget is not None:
                 self.budget.refund(reservation)
-            raise GovernanceDenied(result.error or "denied")
+            raise GovernanceDenied(
+                result.error or "denied",
+                kind=result.reason_code or DenialReason.EXECUTION_ERROR,
+                tool=name,
+                arguments=arguments,
+                trace_id=self.tracer.trace_id if self.tracer else None,
+            )
         if self.budget is not None and reservation is not None:
             self.budget.reconcile(
                 reservation, input_tokens=0, output_tokens=0,
@@ -110,14 +288,23 @@ class Harness:
             )
         return result.output
 
-    def wrap(self, func: Callable[..., Any], name: str | None = None) -> Callable[..., Any]:
+    def wrap(
+        self,
+        func: Callable[..., Any],
+        name: str | None = None,
+        requires_approval: bool = False,
+    ) -> Callable[..., Any]:
         """Register and return a governed version of ``func``.
 
-        Sync functions stay sync, async stay async. Denials raise
-        GovernanceDenied before the original executes.
+        Sync functions stay sync (safe inside a running event loop),
+        async stay async. Denials raise GovernanceDenied before the
+        original executes. ``requires_approval=True`` always pauses
+        for a human, whatever the tool is named.
         """
         tool_name = name or func.__name__
         self.registry.register(func, name=tool_name)
+        if requires_approval:
+            self._approval_required_tools.add(tool_name)
         signature = inspect.signature(func)
 
         def bind(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -134,12 +321,35 @@ class Harness:
 
         @functools.wraps(func)
         def governed(*args: Any, **kwargs: Any) -> Any:
-            return asyncio.run(self.call(tool_name, bind(args, kwargs)))
+            return run_sync(lambda: self.call(tool_name, bind(args, kwargs)))
 
         return governed
 
+    # Adapter constructors: mount this same harness (one policy, one
+    # trace) on a framework instead of repeating seven kwargs.
+    def langgraph(self, tools: list[Any]) -> list[Any]:
+        from airframe.integrations.langgraph import govern_tools
+
+        return govern_tools(tools, harness=self)
+
+    def crewai(self, tools: list[Any]) -> list[Any]:
+        from airframe.integrations.crewai import govern_tools
+
+        return govern_tools(tools, harness=self)
+
+    def openai_agents(self, tools: list[Any]) -> list[Any]:
+        from airframe.integrations.openai_agents import govern_tools
+
+        return govern_tools(tools, harness=self)
+
+    def mcp(self, session: Any) -> Any:
+        from airframe.integrations.mcp import govern_mcp_session
+
+        return govern_mcp_session(session, harness=self)
+
     def govern(self, func: Callable[..., Any] | None = None, **kwargs: Any) -> Any:
-        """Decorator form: ``@harness.govern``."""
+        """Decorator: ``@harness.govern`` or
+        ``@harness.govern(requires_approval=True)``."""
         if func is not None:
             return self.wrap(func)
         return lambda f: self.wrap(f, **kwargs)

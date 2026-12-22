@@ -10,17 +10,21 @@ before execution, with denials returned to the agent as tool results.
     tools = govern_tools(
         [get_balance, refund_payment],
         allowed_tools=["get_balance"],
-        approval_callback=lambda action: False,
+        approval_callback=lambda request: False,
     )
 """
 
 from __future__ import annotations
 
-import asyncio
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
-from airframe.governance import ApprovalDecision, BudgetTracker, HumanApprovalGate
-from airframe.harness import GovernanceDenied, Harness
+from airframe.governance import (
+    ApprovalDecision,
+    ApprovalRequest,
+    BudgetTracker,
+    HumanApprovalGate,
+)
+from airframe.harness import GovernanceDenied, Harness, run_sync
 from airframe.telemetry import AirframeTracer
 
 _INSTALL_HINT = (
@@ -31,12 +35,13 @@ _INSTALL_HINT = (
 
 def govern_tools(
     tools: list[Any],
-    allowed_tools: list[str],
-    approval_callback: Callable[[str], bool | ApprovalDecision] | None = None,
+    allowed_tools: list[str] | None = None,
+    harness: Harness | None = None,
+    approval_callback: Callable[[ApprovalRequest], bool | ApprovalDecision] | None = None,
     budget: BudgetTracker | None = None,
     estimated_cost_usd: float = 0.0,
     approval_gate: HumanApprovalGate | None = None,
-    tracer: AirframeTracer | None = None,
+    tracer: AirframeTracer | Literal[False] | None = None,
 ) -> list[Any]:
     """Return governed copies of CrewAI tools, same names and schemas.
 
@@ -48,16 +53,20 @@ def govern_tools(
     except ImportError as exc:
         raise ImportError(_INSTALL_HINT) from exc
 
-    harness = Harness(
-        allowed_tools=allowed_tools,
-        approval_gate=approval_gate,
-        approval_callback=approval_callback or (lambda _action: False),
-        budget=budget,
-        estimated_cost_usd=estimated_cost_usd,
-        tracer=tracer,
-    )
+    if harness is None:
+        if allowed_tools is None:
+            raise ValueError("allowed_tools is required (or pass harness=)")
+        harness = Harness(
+            allowed_tools=allowed_tools,
+            approval_gate=approval_gate,
+            approval_callback=approval_callback or (lambda _action: False),
+            budget=budget,
+            estimated_cost_usd=estimated_cost_usd,
+            tracer=tracer,
+        )
+    gov = harness
     for tool in tools:
-        harness.registry.register(tool._run, name=tool.name)
+        gov.registry.register(tool._run, name=tool.name)
 
     def make_governed(tool: Any) -> Any:
         class GovernedTool(BaseTool):
@@ -68,27 +77,11 @@ def govern_tools(
             def _run(self, **kwargs: Any) -> Any:
                 async def _call() -> Any:
                     try:
-                        return await harness.call(tool.name, kwargs)
+                        return await gov.call(tool.name, kwargs)
                     except GovernanceDenied as err:
-                        return f"DENIED by Airframe governance: {err}"
+                        return f"DENIED by Airframe governance [{err.reason_code.value}]: {err}"
 
-                try:
-                    asyncio.get_running_loop()
-                except RuntimeError:
-                    return asyncio.run(_call())
-                # Inside a running loop: run governance on a helper thread
-                # loop so we never crash with "asyncio.run() in loop".
-                import threading
-
-                result: dict[str, Any] = {}
-
-                def _thread() -> None:
-                    result["value"] = asyncio.run(_call())
-
-                thread = threading.Thread(target=_thread)
-                thread.start()
-                thread.join()
-                return result["value"]
+                return run_sync(_call)
 
         return GovernedTool()
 

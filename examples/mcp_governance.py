@@ -9,9 +9,8 @@ denied calls never reach the server.
 
 import asyncio
 
-from airframe import ApprovalRule, BudgetTracker, HumanApprovalGate
+from airframe import AirframeTracer, ApprovalRule, BudgetTracker, HumanApprovalGate
 from airframe.integrations.mcp import govern_mcp_session
-from airframe.telemetry import AirframeTracer
 
 
 class MockMCPSession:

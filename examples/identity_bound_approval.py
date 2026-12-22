@@ -19,6 +19,7 @@ approve; below it, SMS is fine.
 import time
 
 from airframe import (
+    AirframeTracer,
     ApprovalDecision,
     ApprovalRule,
     Delegation,
@@ -26,7 +27,6 @@ from airframe import (
     Harness,
     HumanApprovalGate,
 )
-from airframe.telemetry import AirframeTracer
 
 
 def decision(method: str, *, age: float = 20, ceiling: float = 10_000,

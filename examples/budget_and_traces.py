@@ -8,8 +8,7 @@ failure. The ceiling is atomic: concurrent reservations cannot
 overshoot it. Every decision lands in a JSONL audit trace.
 """
 
-from airframe import BudgetExceededError, BudgetTracker
-from airframe.telemetry import AirframeTracer
+from airframe import AirframeTracer, BudgetExceededError, BudgetTracker
 
 
 def main() -> None:

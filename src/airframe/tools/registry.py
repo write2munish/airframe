@@ -7,8 +7,12 @@ import inspect
 import json
 import typing
 from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
@@ -41,16 +45,27 @@ class RegisteredTool:
 
 
 def _is_json_schema_friendly(annotation: Any) -> bool:
-    """Return True if an annotation is a standard primitive/typing construct compatible with JSON schema."""
+    """True if Pydantic can validate/JSON-schema this annotation.
+
+    Literal[...] must not be skipped: a defaulted Literal parameter
+    dropped from the args model accepts any value via extra args.
+    """
     if annotation is inspect.Parameter.empty or annotation is Any:
         return True
     origin = typing.get_origin(annotation)
+    if origin is Literal:
+        return True
     if origin is not None:
         args = typing.get_args(annotation)
         return all(_is_json_schema_friendly(a) for a in args if a is not type(None))
-    if annotation in (str, int, float, bool, list, dict, type(None)):
+    if annotation in (
+        str, int, float, bool, list, dict, type(None),
+        datetime, date, Decimal, UUID,
+    ):
         return True
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+    if isinstance(annotation, type) and issubclass(
+        annotation, (BaseModel, Enum)
+    ):
         return True
     return False
 
@@ -65,6 +80,10 @@ def _build_args_model(tool_name: str, fn: Callable[..., Any]) -> tuple[type[Base
     sig = inspect.signature(fn)
     fields: dict[str, Any] = {}
     required_params: list[str] = []
+    has_var_keyword = any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
 
     for param_name, param in sig.parameters.items():
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
@@ -73,6 +92,14 @@ def _build_args_model(tool_name: str, fn: Callable[..., Any]) -> tuple[type[Base
         ann = hints.get(param_name, param.annotation)
         if ann is inspect.Parameter.empty:
             ann = Any
+        elif isinstance(ann, str):
+            # Unresolved forward reference (e.g. a locally-defined
+            # model under `from __future__ import annotations`):
+            # validate as Any rather than crash on first use.
+            try:
+                ann = eval(ann, fn.__globals__)  # noqa: S307 - own annotation
+            except Exception:
+                ann = Any
 
         # Skip non-JSON-serializable injected dependencies with defaults (e.g. client: AsyncClient | None = None)
         if param.default is not inspect.Parameter.empty and not _is_json_schema_friendly(ann):
@@ -84,11 +111,30 @@ def _build_args_model(tool_name: str, fn: Callable[..., Any]) -> tuple[type[Base
         else:
             fields[param_name] = (ann, param.default)
 
+    # Locally-defined nested models need a rebuild namespace, or
+    # Pydantic defers and fails on first use.
+    namespace: dict[str, Any] = {}
+    for ann, _default in fields.values():
+        stack = [ann]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, type):
+                namespace[item.__name__] = item
+            stack.extend(typing.get_args(item))
     model_cls = create_model(
         f"{tool_name}_Args",
-        __config__=ConfigDict(arbitrary_types_allowed=True, extra="allow"),
+        # Unknown arguments are a validation error, not a pass-through,
+        # unless the tool itself accepts **kwargs.
+        __config__=ConfigDict(
+            arbitrary_types_allowed=True,
+            extra="allow" if has_var_keyword else "forbid",
+        ),
         **fields,
     )
+    try:
+        model_cls.model_rebuild(_types_namespace=namespace)
+    except Exception:
+        pass
     return model_cls, required_params
 
 
@@ -115,7 +161,12 @@ class ToolRegistry:
         desc = description if description is not None else (doc.splitlines()[0] if doc else "")
 
         args_model, required_params = _build_args_model(tool_name, fn)
-        input_schema = args_model.model_json_schema()
+        try:
+            input_schema = args_model.model_json_schema()
+        except Exception:
+            # Locally-defined nested models validate fine but cannot
+            # always render JSON schema; never fail registration.
+            input_schema = {}
 
         spec = ToolSpec(
             name=tool_name,

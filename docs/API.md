@@ -4,31 +4,46 @@ Governance core only. Everything below is importable from `airframe`
 unless a submodule path is shown. Runnable examples for each area are
 in [`examples/`](../examples/).
 
-## Tools: allowlist + approval
+## Harness: the front door
 
 ```python
-from airframe import HumanApprovalGate, ToolRegistry, ToolRunner
+from airframe import ApprovalRule, BudgetTracker, Harness, HumanApprovalGate
 
-registry = ToolRegistry()
-registry.register(get_balance)                 # sync or async callable
-registry.load_from_file("tools.py")            # or load a module of tools
+harness = Harness(
+    allowed_tools=["get_balance", "refund_payment"],   # required; [] denies all,
+                                                       # ALLOW_ALL_TOOLS allows all
+    approval_gate=HumanApprovalGate(
+        rules=[ApprovalRule("refund_payment", "amount_inr", gt=5000)]),
+    approval_callback=lambda request: False,  # ApprovalRequest: .tool, .arguments
+    budget=BudgetTracker(max_cost_usd=1.00),
+    estimated_cost_usd=0.05,
+)  # trace=True by default: local JSONL audit; trace=False disables
 
-runner = ToolRunner(
-    registry=registry,
-    allowed_tools=["get_balance"],             # everything else denied
-    approval_gate=HumanApprovalGate(),         # destructive names need a human
-    approval_callback=lambda action: False,    # your UI / Slack / CLI prompt
-)
-result = await runner.execute("get_balance", {"account_id": "acct_42"})
-# result.success / result.output / result.error
+@harness.govern
+def refund_payment(account_id: str, amount_inr: float) -> dict: ...
+
+@harness.govern(requires_approval=True)
+def delete_customer_record(customer_id: str) -> dict: ...
 ```
 
-- `HumanApprovalGate(sensitive_patterns=None)` — regex list; defaults
-  catch `delete`, `drop table`, `rm -rf`, `push --force`, `format`,
-  `shutdown`. Snake_case names are normalised, so
-  `delete_customer_record` matches `\bdelete\b`.
-- Denials raise/return before execution: `ApprovalRejectedError` for
-  human rejection; non-allowlisted tools return a failed result.
+- Pipeline: reserve → allowlist → approval → execute →
+  reconcile/refund → trace. Denials raise one type,
+  `GovernanceDenied(kind, reason, trace_id)` with `tool`/`arguments`;
+  `kind` is a `DenialReason` (`not_allowlisted`, `approval_rejected`,
+  `budget_exceeded`, `stale_auth`, ...). Adapters render it as
+  `DENIED by Airframe governance [<kind>]: ...`.
+- `harness.check(tool, arguments)` dry-runs policy: returns a
+  `GovernanceDecision` (allowed / requires_approval / reason_code)
+  without executing, reserving budget, or invoking the callback.
+- Sync governed functions are safe inside a running event loop
+  (notebooks, FastAPI); async stay async.
+- Mount the same harness: `harness.langgraph(tools)`,
+  `harness.crewai(tools)`, `harness.openai_agents(tools)`,
+  `harness.mcp(session)`.
+- `approval_callback` receives a structured `ApprovalRequest`
+  (`.tool`, `.arguments`); it is also a `str` rendering
+  `"tool {json}"`, so text-based callbacks keep working. Return
+  bool or `ApprovalDecision` (below).
 
 ### Identity-bound approval: who approved, under what delegation
 
@@ -50,7 +65,7 @@ gate = HumanApprovalGate(
     auth_method_amount_threshold=10_000,
 )
 
-def approval_callback(action: str) -> ApprovalDecision:
+def approval_callback(request) -> ApprovalDecision:  # request.tool/.arguments
     # from your approval UI / IdP — never put secrets in these fields
     return ApprovalDecision(
         approver="munish",
@@ -129,9 +144,9 @@ See
 ## Sensors: verify output in tiers
 
 ```python
-from airframe import Sensor, SensorPipeline, SensorResult
-from airframe.sensors.tier1_deterministic import (
+from airframe import (
     ExitCodeSensor, KeywordSensor, PythonASTSensor, RegexSensor,
+    Sensor, SensorPipeline, SensorResult,
 )
 
 pipeline = SensorPipeline([PythonASTSensor(), KeywordSensor("k", ["def solve"])])
@@ -140,9 +155,9 @@ results = await pipeline.run(candidate_text)   # list[SensorResult]
 
 - Tier 1 deterministic: `PythonASTSensor`, `RegexSensor(name, pattern, must_match=True)`,
   `KeywordSensor(name, required_keywords)`, `ExitCodeSensor`.
-- Tier 2 semantic (`airframe.sensors.tier2_semantic`):
+- Tier 2 semantic:
   `ToolCallValidatorSensor`, `TokenOverlapSensor`.
-- Tier 3 judge (`airframe.sensors.tier3_judge`): `ModelJudgeSensor`
+- Tier 3 judge: `ModelJudgeSensor`
   with a `JudgeRubric`; bring any adapter implementing `JudgeAdapter`.
 - Custom sensor: subclass `Sensor`, implement `name`, `tier`,
   `async evaluate(candidate, context=None) -> SensorResult`.
@@ -175,7 +190,7 @@ Example: [`examples/pii_redaction.py`](../examples/pii_redaction.py).
 ## Guards: payload bounds + schema
 
 ```python
-from airframe.guards.executable import ExecutableGuard, PayloadBounds
+from airframe import ExecutableGuard, PayloadBounds
 
 guard = ExecutableGuard(schema=MyPydanticModel,
                         bounds=PayloadBounds(max_bytes=8192, max_lines=200,
@@ -194,7 +209,7 @@ from airframe.integrations.langgraph import govern_tools
 
 tools = govern_tools([get_balance, refund_payment],
                      allowed_tools=["get_balance"],
-                     approval_callback=lambda action: False,
+                     approval_callback=lambda request: False,
                      budget=budget, estimated_cost_usd=0.05)
 # hand `tools` to ToolNode / bind_tools; denials return as tool results
 ```
@@ -204,7 +219,7 @@ Example: [`examples/langgraph_governance.py`](../examples/langgraph_governance.p
 ## Telemetry: audit traces
 
 ```python
-from airframe.telemetry import AirframeTracer
+from airframe import AirframeTracer
 
 tracer = AirframeTracer(trace_dir=".airframe/traces")
 with tracer.start_span("agent_run", kind="root"):
@@ -214,6 +229,17 @@ with tracer.start_span("agent_run", kind="root"):
 
 Span kinds: `root`, `supervisor`, `worker`, `model`, `tool`, `sensor`.
 Traces are durable JSONL; inspect with `airframe trace` (`--json` for CI).
+
+## Advanced: ToolRegistry / ToolRunner
+
+The layered core under `Harness`, public for custom pipelines:
+register callables in a `ToolRegistry`, execute through a
+`ToolRunner(registry=..., allowed_tools=[...])`. Fail-closed:
+`allowed_tools=None` or `[]` denies everything;
+`allowed_tools=ALLOW_ALL_TOOLS` is the explicit allow-all.
+`ToolExecutionResult` denials carry the same `reason_code`
+vocabulary as `GovernanceDenied`; human rejection raises
+`ApprovalRejectedError` with `reason_code`/`tool`/`arguments`.
 
 ## CLI
 
@@ -239,30 +265,13 @@ tools. Denied calls never execute; the agent receives a
 `DENIED by Airframe governance: ...` result. See
 `examples/crewai_governance.py`.
 
-## Shared Harness + MCP
+## Adapters + MCP
 
-One pipeline for every adapter: reserve → allowlist → approval →
-execute → reconcile/refund → trace.
-
-```python
-from airframe import ApprovalRule, Harness, HumanApprovalGate
-
-harness = Harness(
-    allowed_tools=["get_balance", "refund_payment"],
-    approval_gate=HumanApprovalGate(
-        rules=[ApprovalRule("refund_payment", "amount_inr", gt=5000)]
-    ),
-    approval_callback=lambda action: False,
-)
-
-@harness.govern
-def refund_payment(account_id: str, amount_inr: float) -> dict: ...
-# small refunds run; >5000 needs a human; denials raise GovernanceDenied
-```
-
-Approval matching is name-based across snake_case/camelCase/hyphenated
-forms; argument values are not pattern-matched (except shell `command`
-arguments). Use `ApprovalRule` for thresholds.
+`govern_tools(tools, allowed_tools=[...], ...)` per framework, or
+mount an existing harness: `harness.langgraph(tools)` /
+`harness.crewai(tools)` / `harness.openai_agents(tools)` /
+`harness.mcp(session)`. Denied calls never execute; the agent
+receives `DENIED by Airframe governance [<kind>]: ...`.
 
 MCP sessions (any object with `call_tool(name, arguments)`):
 
@@ -270,7 +279,7 @@ MCP sessions (any object with `call_tool(name, arguments)`):
 from airframe.integrations.mcp import govern_mcp_session
 
 session = govern_mcp_session(client_session, allowed_tools=["get_balance"],
-                             approval_callback=lambda action: False)
+                             approval_callback=lambda request: False)
 result = await session.call_tool("refund_payment", {...})
 # denied: {"isError": True, "content": [...]} — never reaches the server
 ```

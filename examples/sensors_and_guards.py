@@ -10,9 +10,17 @@ import asyncio
 
 from pydantic import BaseModel
 
-from airframe import Sensor, SensorPipeline, SensorResult
-from airframe.guards.executable import ExecutableGuard, GuardViolationError, PayloadBounds
-from airframe.sensors.tier1_deterministic import KeywordSensor, PythonASTSensor, RegexSensor
+from airframe import (
+    ExecutableGuard,
+    GuardViolationError,
+    KeywordSensor,
+    PayloadBounds,
+    PythonASTSensor,
+    RegexSensor,
+    Sensor,
+    SensorPipeline,
+    SensorResult,
+)
 
 
 class Output(BaseModel):

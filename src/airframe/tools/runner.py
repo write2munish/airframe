@@ -9,13 +9,16 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from pydantic import BaseModel
 
-from airframe.governance.circuit_breakers import (
+from airframe.governance import (
     ApprovalDecision,
     ApprovalRejectedError,
+    ApprovalRequest,
     BudgetExceededError,
+    DenialReason,
     HumanApprovalGate,
     StallDetector,
 )
+from airframe.governance.errors import _AllowAllTools
 from airframe.sensors.tier2_semantic import ToolCallValidatorSensor
 from airframe.tools.registry import ToolNotFoundError, ToolRegistry
 
@@ -24,13 +27,19 @@ if TYPE_CHECKING:
 
 
 class ToolExecutionResult(BaseModel):
-    """Normalized execution result from ToolRunner."""
+    """Normalized execution result from ToolRunner.
+
+    Denials carry the same ``reason_code`` vocabulary as
+    ``GovernanceDenied`` — never string-match ``error``.
+    """
 
     tool_name: str
     success: bool
     output: Any = None
     error: str | None = None
     latency_ms: float = 0.0
+    reason_code: DenialReason | None = None
+    arguments: dict[str, Any] = {}
 
 
 class ToolRunner:
@@ -39,14 +48,22 @@ class ToolRunner:
     def __init__(
         self,
         registry: ToolRegistry,
-        allowed_tools: list[str] | None = None,
+        allowed_tools: list[str] | _AllowAllTools | None = None,
         approval_gate: HumanApprovalGate | None = None,
         stall_detector: StallDetector | None = None,
-        approval_callback: Callable[[str], bool | ApprovalDecision] | None = None,
+        approval_callback: Callable[[ApprovalRequest], bool | ApprovalDecision] | None = None,
         tracer: AirframeTracer | None = None,
+        approval_required_tools: set[str] | None = None,
     ) -> None:
         self.registry = registry
-        self.allowed_tools = allowed_tools
+        # Fail closed: None and [] both deny everything. Allow every
+        # registered tool only via the explicit ALLOW_ALL_TOOLS.
+        self.allowed_tools: list[str] | _AllowAllTools = (
+            [] if allowed_tools is None else allowed_tools
+        )
+        self.approval_required_tools = (
+            approval_required_tools if approval_required_tools is not None else set()
+        )
         self.approval_gate = approval_gate or HumanApprovalGate()
         self.stall_detector = stall_detector
         self.approval_callback = approval_callback
@@ -56,7 +73,7 @@ class ToolRunner:
         self,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
-        allowed_tools: list[str] | None = None,
+        allowed_tools: list[str] | _AllowAllTools | None = None,
         pre_execute_callback: Callable[[], None] | None = None,
     ) -> ToolExecutionResult:
         """Validate, govern, and execute a registered tool.
@@ -84,6 +101,7 @@ class ToolRunner:
             except ApprovalRejectedError as err:
                 span.set_attribute("decision", "DENY")
                 span.set_attribute("reason", str(err))
+                span.set_attribute("reason_code", err.reason_code.value)
                 if err.decision is not None:
                     for key, value in err.decision.trace_attributes().items():
                         span.set_attribute(key, value)
@@ -93,13 +111,15 @@ class ToolRunner:
             span.set_attribute("decision", "ALLOW" if result.success else "DENY")
             if result.error:
                 span.set_attribute("reason", result.error)
+            if result.reason_code is not None:
+                span.set_attribute("reason_code", result.reason_code.value)
             return result
 
     async def _execute(
         self,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
-        allowed_tools: list[str] | None = None,
+        allowed_tools: list[str] | _AllowAllTools | None = None,
         pre_execute_callback: Callable[[], None] | None = None,
         approval_attrs: dict[str, Any] | None = None,
     ) -> ToolExecutionResult:
@@ -121,11 +141,15 @@ class ToolRunner:
                 success=False,
                 error=err_msg,
                 latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                reason_code=DenialReason.TOOL_NOT_FOUND,
+                arguments=args,
             )
 
         # 2. Tier 2 ToolCallValidatorSensor check (whitelist & required params)
         validator = ToolCallValidatorSensor(
-            allowed_tools=effective_allowed or [],
+            allowed_tools=(
+                None if not isinstance(effective_allowed, list) else list(effective_allowed)
+            ),
             required_params={tool_name: reg_tool.spec.required_params},
         )
         sensor_res = await validator.evaluate({"tool_name": tool_name, "arguments": args})
@@ -141,30 +165,49 @@ class ToolRunner:
                 success=False,
                 error=sensor_res.message,
                 latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                reason_code=(
+                    DenialReason.NOT_ALLOWLISTED
+                    if "allowed_tools" in sensor_res.diagnostics
+                    else DenialReason.VALIDATION_ERROR
+                ),
+                arguments=args,
             )
 
         # 3. Coerce arguments BEFORE approval: rules must see typed values,
         #    not raw strings ("99999" must not bypass a >5000 rule).
         try:
-            call_kwargs = reg_tool.args_model(**args).model_dump()
+            _model = reg_tool.args_model(**args)
+            # Preserve nested BaseModel instances: model_dump() would
+            # hand the tool plain dicts where it annotated models.
+            call_kwargs = {
+                name: getattr(_model, name) for name in type(_model).model_fields
+            }
+            call_kwargs.update(_model.__pydantic_extra__ or {})
         except Exception as validation_err:
             return ToolExecutionResult(
                 tool_name=tool_name,
                 success=False,
                 error=f"ValidationError: {validation_err}",
                 latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                reason_code=DenialReason.VALIDATION_ERROR,
+                arguments=args,
             )
 
         # 4. Human-in-the-Loop approval gate check for destructive operations
-        action_text = f"{tool_name} {json.dumps(call_kwargs, default=str)}"
-        if self.approval_gate.requires_approval(tool_name, call_kwargs):
+        request = ApprovalRequest(tool_name, call_kwargs)
+        if tool_name in self.approval_required_tools or (
+            self.approval_gate.requires_approval(tool_name, call_kwargs)
+        ):
             if self.approval_callback is None:
                 raise ApprovalRejectedError(
-                    f"Operation '{action_text}' requires interactive human approval, "
-                    "but no approval_callback was configured."
+                    f"Operation '{request}' requires interactive human approval, "
+                    "but no approval_callback was configured.",
+                    reason_code=DenialReason.APPROVAL_REQUIRED,
+                    tool=tool_name,
+                    arguments=call_kwargs,
                 )
             decision = self.approval_gate.request_approval(
-                action_text, self.approval_callback,
+                request, self.approval_callback,
                 tool_name=tool_name, arguments=call_kwargs,
             )
             if approval_attrs is not None:
@@ -182,6 +225,8 @@ class ToolRunner:
                     success=False,
                     error=str(budget_err),
                     latency_ms=(time.perf_counter() - start_t) * 1000.0,
+                    reason_code=DenialReason.BUDGET_EXCEEDED,
+                    arguments=call_kwargs,
                 )
 
         # 5. Invoke with coerced arguments
@@ -216,4 +261,6 @@ class ToolRunner:
                 success=False,
                 error=err_str,
                 latency_ms=elapsed_ms,
+                reason_code=DenialReason.EXECUTION_ERROR,
+                arguments=call_kwargs,
             )

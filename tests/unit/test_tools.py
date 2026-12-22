@@ -8,6 +8,7 @@ import warnings
 import pytest
 
 from airframe.governance.circuit_breakers import (
+    ALLOW_ALL_TOOLS,
     ApprovalRejectedError,
     HumanApprovalGate,
     StallDetectedError,
@@ -41,7 +42,7 @@ def test_load_tools_from_file_and_execute(tmp_path):
     specs = registry.load_from_file(tools_file)
     assert {"calculate", "fetch_rate"}.issubset({s.name for s in specs})
 
-    runner = ToolRunner(registry=registry)
+    runner = ToolRunner(registry=registry, allowed_tools=ALLOW_ALL_TOOLS)
     calc_res = asyncio.run(runner.execute("calculate", {"expression": "(450 * 12) + (1800 / 4)"}))
     assert calc_res.success is True
     assert calc_res.output["result"] == 5850.0
@@ -105,13 +106,13 @@ def test_tool_runner_governance_hitl_and_stall_detector():
     registry.register(flaky_tool)
 
     # 1. HITL blocks destructive pattern without approval
-    runner_no_cb = ToolRunner(registry=registry, approval_gate=HumanApprovalGate())
+    runner_no_cb = ToolRunner(registry=registry, allowed_tools=ALLOW_ALL_TOOLS, approval_gate=HumanApprovalGate())
     with pytest.raises(ApprovalRejectedError, match="requires interactive human approval"):
         asyncio.run(runner_no_cb.execute("run_shell", {"command": "rm -rf /important"}))
 
     # HITL rejects when callback returns False
     runner_reject = ToolRunner(
-        registry=registry,
+        registry=registry, allowed_tools=ALLOW_ALL_TOOLS,
         approval_gate=HumanApprovalGate(),
         approval_callback=lambda desc: False,
     )
@@ -130,7 +131,7 @@ def test_tool_runner_governance_hitl_and_stall_detector():
 
     # 3. StallDetector trips on 3 identical failures
     detector = StallDetector(stall_threshold=3)
-    stall_runner = ToolRunner(registry=registry, stall_detector=detector)
+    stall_runner = ToolRunner(registry=registry, allowed_tools=ALLOW_ALL_TOOLS, stall_detector=detector)
 
     r1 = asyncio.run(stall_runner.execute("flaky_tool", {"arg": "same"}))
     r2 = asyncio.run(stall_runner.execute("flaky_tool", {"arg": "same"}))

@@ -1,27 +1,31 @@
-"""Schema sensor for deterministic Pydantic contract validation."""
+"""Schema sensor: Tier 1 adapter over ExecutableGuard.
+
+One implementation of bounds+JSON-extraction+schema validation lives
+in ``airframe.guards.ExecutableGuard``; this sensor only renders its
+verdict as a SensorResult for pipeline evaluation.
+"""
 
 from __future__ import annotations
 
-import json
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
-from airframe.guards.json_payload import extract_json_payload
+from airframe.guards.executable import ExecutableGuard, GuardViolationError, PayloadBounds
 from airframe.sensors.base import Sensor, SensorResult
-
-if TYPE_CHECKING:
-    pass
 
 T = TypeVar("T", bound=BaseModel)
 
 
 class SchemaSensor(Sensor, Generic[T]):
-    """Tier 1 Deterministic Sensor validating candidate output against a Pydantic schema contract."""
+    """Tier 1 deterministic sensor validating output against a schema."""
 
-    def __init__(self, schema: type[T], bounds: Any | None = None) -> None:
+    def __init__(
+        self, schema: type[T], bounds: PayloadBounds | None = None
+    ) -> None:
         self.schema = schema
         self.bounds = bounds
+        self._guard = ExecutableGuard(schema=schema, bounds=bounds)
 
     @property
     def name(self) -> str:
@@ -31,49 +35,25 @@ class SchemaSensor(Sensor, Generic[T]):
     def tier(self) -> int:
         return 1
 
-    async def evaluate(self, candidate: Any, context: dict[str, Any] | None = None) -> SensorResult:
+    async def evaluate(
+        self, candidate: Any, context: dict[str, Any] | None = None
+    ) -> SensorResult:
         if isinstance(candidate, self.schema):
             return SensorResult(
-                sensor_name=self.name,
-                tier=1,
-                passed=True,
+                sensor_name=self.name, tier=1, passed=True,
                 message=f"Valid instance of {self.schema.__name__}",
                 diagnostics={"data": candidate.model_dump()},
             )
-
-        raw_text = str(candidate)
-
-        # 1. Bounds check if configured
-        if self.bounds is not None:
-            from airframe.guards.executable import ExecutableGuard, GuardViolationError
-            guard = ExecutableGuard(schema=self.schema, bounds=self.bounds)
-            try:
-                guard.check_bounds(raw_text)
-            except GuardViolationError as err:
-                return SensorResult(
-                    sensor_name=self.name,
-                    tier=1,
-                    passed=False,
-                    message=f"Payload bounds violation: {err.message}",
-                    diagnostics=err.details,
-                )
-
-        # 2. Extract and validate JSON
-        clean_json = extract_json_payload(raw_text)
         try:
-            validated = self.schema.model_validate_json(clean_json)
+            validated = self._guard.validate(str(candidate))
+        except GuardViolationError as err:
             return SensorResult(
-                sensor_name=self.name,
-                tier=1,
-                passed=True,
-                message=f"Output conforms to {self.schema.__name__}",
-                diagnostics={"data": validated.model_dump()},
+                sensor_name=self.name, tier=1, passed=False,
+                message=f"Schema validation failed [{err.guard_name}]: {err.message}",
+                diagnostics=err.details,
             )
-        except (ValidationError, json.JSONDecodeError) as err:
-            return SensorResult(
-                sensor_name=self.name,
-                tier=1,
-                passed=False,
-                message=f"Schema validation failed for '{self.schema.__name__}': {err}",
-                diagnostics={"error": str(err), "clean_json": clean_json},
-            )
+        return SensorResult(
+            sensor_name=self.name, tier=1, passed=True,
+            message=f"Output conforms to {self.schema.__name__}",
+            diagnostics={"data": validated.model_dump()},
+        )

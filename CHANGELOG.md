@@ -6,6 +6,39 @@ All notable changes to Airframe are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Developer front door: README/API lead with a 12-line `Harness`
+  example; `allowed_tools` is required (`[]` denies everything,
+  `ALLOW_ALL_TOOLS` is the explicit allow-all; `ToolRunner`
+  `None`/`[]` deny all). Audit tracing on by default
+  (`trace=True`, local JSONL; `trace=False` disables).
+- One structured denial type: `GovernanceDenied(kind, reason,
+  trace_id)` with `tool`/`arguments`; `kind` is a `DenialReason`
+  enum shared by `ToolExecutionResult.reason_code`,
+  `ApprovalRejectedError`, and adapter `DENIED [<kind>]` strings.
+- `approval_callback` receives a structured `ApprovalRequest`
+  (`.tool`, `.arguments`); it remains a `str` for text callbacks.
+- `harness.check(tool, arguments)` dry-run, `@harness.govern(
+  requires_approval=True)`, adapter constructors
+  `harness.langgraph/crewai/openai_agents/mcp(...)`, sync governed
+  calls safe inside a running event loop across adapters.
+- Shallow imports for the full documented surface
+  (`AirframeTracer`, `RegexSensor`, `ExecutableGuard`, ...),
+  `airframe-harness[all]` extra, governance split into
+  `errors.py`/`budget.py`/`approval.py` (circuit_breakers shim kept).
+
+### Fixed
+- Empty allowlist no longer allows everything; NaN/inf budget
+  ceilings, estimates and approval thresholds rejected;
+  `Literal[...]` parameters no longer skipped from validation;
+  nested Pydantic models reach tools as models, not dicts;
+  unknown arguments are validation errors.
+
+### Removed
+- Dead code: telemetry scorecard diff, `RecursionLimiter`,
+  unenforced `Budget` fields/aliases. `SchemaSensor` now delegates
+  to `ExecutableGuard` (one implementation).
+
 ### Added
 - Auth-method allowlist (#54): `HumanApprovalGate(allowed_auth_methods=
   {"passkey", "hardware_key"}, auth_method_amount_threshold=...)` adds

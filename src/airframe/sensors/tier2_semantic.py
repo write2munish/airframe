@@ -18,7 +18,7 @@ class ToolCallValidatorSensor(Sensor):
         required_params: dict[str, list[str]] | None = None,
     ) -> None:
         self._name = name
-        self.allowed_tools = allowed_tools or []
+        self.allowed_tools = allowed_tools
         self.required_params = required_params or {}
 
     @property
@@ -50,7 +50,7 @@ class ToolCallValidatorSensor(Sensor):
                 message="Tool call missing 'tool_name' or 'name' field.",
             )
 
-        if self.allowed_tools and tool_name not in self.allowed_tools:
+        if self.allowed_tools is not None and tool_name not in self.allowed_tools:
             return SensorResult(
                 sensor_name=self.name,
                 tier=self.tier,

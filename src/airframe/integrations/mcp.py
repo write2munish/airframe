@@ -9,15 +9,20 @@ instead of executing.
     from airframe.integrations.mcp import govern_mcp_session
 
     governed = govern_mcp_session(session, allowed_tools=["get_balance"],
-                                  approval_callback=lambda action: False)
+                                  approval_callback=lambda request: False)
     result = await governed.call_tool("refund_payment", {...})  # denied
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
-from airframe.governance import ApprovalDecision, BudgetTracker, HumanApprovalGate
+from airframe.governance import (
+    ApprovalDecision,
+    ApprovalRequest,
+    BudgetTracker,
+    HumanApprovalGate,
+)
 from airframe.harness import GovernanceDenied, Harness
 from airframe.telemetry import AirframeTracer
 
@@ -29,7 +34,7 @@ class GovernedMCPSession:
                  allowed_tools: list[str] | None = None) -> None:
         self._session = session
         self._harness = harness
-        self._allowed = set(allowed_tools or [])
+        self._allowed = None if allowed_tools is None else set(allowed_tools)
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._session, item)
@@ -43,12 +48,12 @@ class GovernedMCPSession:
         # Only allowlisted names are registered: unknown-name spam
         # cannot grow the registry. Non-allowlisted calls are denied
         # by the pipeline without registration.
-        if name in self._allowed and name not in self._harness.registry:
+        if (self._allowed is None or name in self._allowed) and name not in self._harness.registry:
             self._harness.registry.register(_forward, name=name)
         try:
             return await self._harness.call(name, args)
         except GovernanceDenied as err:
-            text = f"DENIED by Airframe governance: {err}"
+            text = f"DENIED by Airframe governance [{err.reason_code.value}]: {err}"
             try:
                 from mcp.types import CallToolResult, TextContent
 
@@ -64,20 +69,32 @@ class GovernedMCPSession:
 
 def govern_mcp_session(
     session: Any,
-    allowed_tools: list[str],
+    allowed_tools: list[str] | None = None,
+    harness: Harness | None = None,
     approval_gate: HumanApprovalGate | None = None,
-    approval_callback: Callable[[str], bool | ApprovalDecision] | None = None,
+    approval_callback: Callable[[ApprovalRequest], bool | ApprovalDecision] | None = None,
     budget: BudgetTracker | None = None,
     estimated_cost_usd: float = 0.0,
-    tracer: AirframeTracer | None = None,
+    tracer: AirframeTracer | Literal[False] | None = None,
 ) -> GovernedMCPSession:
     """Return a governed wrapper around an MCP client session."""
-    harness = Harness(
-        allowed_tools=allowed_tools,
-        approval_gate=approval_gate,
-        approval_callback=approval_callback,
-        budget=budget,
-        estimated_cost_usd=estimated_cost_usd,
-        tracer=tracer,
+    if harness is None:
+        if allowed_tools is None:
+            raise ValueError("allowed_tools is required (or pass harness=)")
+        harness = Harness(
+            allowed_tools=allowed_tools,
+            approval_gate=approval_gate,
+            approval_callback=approval_callback,
+            budget=budget,
+            estimated_cost_usd=estimated_cost_usd,
+            tracer=tracer,
+        )
+    return GovernedMCPSession(
+        session, harness,
+        allowed_tools=(
+            allowed_tools
+            if allowed_tools is not None
+            else (list(harness.runner.allowed_tools)
+                  if isinstance(harness.runner.allowed_tools, list) else None)
+        ),
     )
-    return GovernedMCPSession(session, harness, allowed_tools=allowed_tools)

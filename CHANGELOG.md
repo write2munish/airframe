@@ -7,6 +7,16 @@ All notable changes to Airframe are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Identity-bound approval (#48): `approval_callback` may return an
+  `ApprovalDecision` (approver, auth method, `authenticated_at`,
+  `Delegation` with tool scope, amount ceiling and expiry) instead of
+  a plain bool, which keeps working unchanged. The gate denies before
+  execution on expired delegation, out-of-scope tool, amount above
+  the delegation ceiling, stale authentication
+  (`HumanApprovalGate(max_auth_age_seconds=...)`) and anonymous
+  approval (`require_identity=True`). Audit spans name the approver
+  and delegation on ALLOW and DENY. Runnable example:
+  `examples/identity_bound_approval.py`.
 - Budget reservation expiry (#46): reservations carry a TTL
   (`BudgetTracker(reservation_ttl_seconds=300)` by default, `None`
   disables, `reserve(ttl_seconds=...)` overrides per hold). Expired

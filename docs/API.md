@@ -30,6 +30,47 @@ result = await runner.execute("get_balance", {"account_id": "acct_42"})
 - Denials raise/return before execution: `ApprovalRejectedError` for
   human rejection; non-allowlisted tools return a failed result.
 
+### Identity-bound approval: who approved, under what delegation
+
+A bool callback proves someone clicked yes, not that the right person
+did — a SIM-swap attacker on a stale session passes it perfectly.
+Return an `ApprovalDecision` instead and the gate validates it before
+execution; plain bool returns keep working unchanged.
+
+```python
+import time
+from airframe import ApprovalDecision, Delegation, HumanApprovalGate
+
+gate = HumanApprovalGate(
+    max_auth_age_seconds=300,   # stale authentication denies
+    require_identity=True,      # anonymous approval denies
+)
+
+def approval_callback(action: str) -> ApprovalDecision:
+    # from your approval UI / IdP — never put secrets in these fields
+    return ApprovalDecision(
+        approver="munish",
+        auth_method="passkey",
+        authenticated_at=time.time() - 20,   # epoch or datetime (naive = UTC)
+        delegation=Delegation(
+            tools=("refund_payment",),       # None = any; "*" wildcards ok
+            max_amount=10_000,               # amount auto-detected
+            expires_at=time.time() + 3600,   # None = standing delegation
+            granted_by="ops-lead",
+        ),
+    )
+```
+
+Denied before execution, with reasons: expired delegation, tool
+outside delegation scope, amount above the delegation ceiling
+(string-encoded amounts are coerced; an unverifiable amount fails
+closed), authentication older than `max_auth_age_seconds`, and —
+with `require_identity=True` — approvals naming no approver. The
+audit span records `approval.approver`, `approval.auth_method`,
+`approval.authenticated_at` and the delegation scope/ceiling/expiry
+on both ALLOW and DENY. Example:
+[`examples/identity_bound_approval.py`](../examples/identity_bound_approval.py).
+
 ## Budget: atomic reserve / reconcile / refund
 
 ```python

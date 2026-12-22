@@ -14,6 +14,7 @@ import inspect
 from typing import Any, Callable
 
 from airframe.governance import (
+    ApprovalDecision,
     ApprovalRejectedError,
     BudgetExceededError,
     BudgetTracker,
@@ -41,7 +42,7 @@ class Harness:
         self,
         allowed_tools: list[str] | None = None,
         approval_gate: HumanApprovalGate | None = None,
-        approval_callback: Callable[[str], bool] | None = None,
+        approval_callback: Callable[[str], bool | ApprovalDecision] | None = None,
         budget: BudgetTracker | None = None,
         estimated_cost_usd: float = 0.0,
         tracer: AirframeTracer | None = None,

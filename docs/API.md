@@ -44,6 +44,10 @@ from airframe import ApprovalDecision, Delegation, HumanApprovalGate
 gate = HumanApprovalGate(
     max_auth_age_seconds=300,   # stale authentication denies
     require_identity=True,      # anonymous approval denies
+    # Step-up auth: above 10,000 only strong methods approve.
+    # Omit the threshold to require them for every approval.
+    allowed_auth_methods={"passkey", "hardware_key"},
+    auth_method_amount_threshold=10_000,
 )
 
 def approval_callback(action: str) -> ApprovalDecision:
@@ -65,10 +69,23 @@ Denied before execution, with reasons: expired delegation, tool
 outside delegation scope, amount above the delegation ceiling
 (string-encoded amounts are coerced; an unverifiable amount fails
 closed), authentication older than `max_auth_age_seconds`, and —
-with `require_identity=True` — approvals naming no approver. The
-audit span records `approval.approver`, `approval.auth_method`,
-`approval.authenticated_at` and the delegation scope/ceiling/expiry
-on both ALLOW and DENY. Example:
+with `require_identity=True` — approvals naming no approver.
+
+Freshness is not strength: a fresh SMS OTP is still not a passkey.
+`allowed_auth_methods` ranks methods, optionally as step-up auth
+above `auth_method_amount_threshold` (amount auto-detected like the
+delegation ceiling, binding the largest amount-like argument; an
+unverifiable amount cannot prove it is below the threshold, so the
+allowlist applies). A matching
+`ApprovalRule(..., allowed_auth_methods={...})` narrows further —
+gate and rule allowlists intersect. Method names compare
+case-insensitively. When an allowlist applies, an approval with no
+`auth_method` — including a plain bool callback — denies
+fail-closed; below the threshold (or with no allowlist configured)
+bool callbacks are unaffected. The audit span records
+`approval.approver`, `approval.auth_method`,
+`approval.required_auth_methods`, `approval.authenticated_at` and
+the delegation scope/ceiling/expiry on both ALLOW and DENY. Example:
 [`examples/identity_bound_approval.py`](../examples/identity_bound_approval.py).
 
 ## Budget: atomic reserve / reconcile / refund

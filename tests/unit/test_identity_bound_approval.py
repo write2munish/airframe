@@ -6,6 +6,7 @@ import pytest
 
 from airframe import (
     ApprovalDecision,
+    ApprovalRejectedError,
     ApprovalRule,
     Delegation,
     GovernanceDenied,
@@ -206,6 +207,67 @@ def test_wildcard_delegation_and_datetime_timestamps():
     refund, _delete, calls = make_harness(lambda _a: decision)
     assert refund("a", 8000)["refunded"] == 8000
     assert calls
+
+
+def test_nan_amount_cannot_bypass_rule_or_ceiling():
+    # NaN compares False against gt=5000 and against the ceiling, so
+    # it used to execute with no approval at all.
+    refund, _delete, calls = make_harness(lambda _a: fresh_decision())
+    with pytest.raises(GovernanceDenied, match="not a finite number"):
+        refund("a", float("nan"))
+    assert calls == []
+
+
+def test_decoy_amount_argument_cannot_hide_principal_from_ceiling():
+    calls = []
+    harness = Harness(
+        allowed_tools=["refund_payment"],
+        approval_gate=HumanApprovalGate(
+            rules=[ApprovalRule("refund_payment", "amount_inr", gt=5000)],
+            _clock=lambda: NOW,
+        ),
+        approval_callback=lambda _a: fresh_decision(),
+    )
+
+    @harness.govern
+    def refund_payment(amount: float, amount_inr: float) -> dict:
+        """Refund with a small fee beside a large principal."""
+        calls.append((amount, amount_inr))
+        return {"refunded": amount_inr}
+
+    with pytest.raises(GovernanceDenied, match="exceeds delegation ceiling"):
+        refund_payment(1, 20_000)
+    assert calls == []
+
+
+def test_nonfinite_timestamps_deny():
+    gate = HumanApprovalGate(max_auth_age_seconds=300, _clock=lambda: NOW)
+    stale = fresh_decision(authenticated_at=float("nan"))
+    with pytest.raises(ApprovalRejectedError, match="not a finite timestamp"):
+        gate.request_approval(
+            "refund_payment", lambda _a: stale,
+            tool_name="refund_payment", arguments={"amount_inr": 8000},
+        )
+    never_expires = fresh_decision(
+        delegation=Delegation(
+            tools=("refund_payment",), max_amount=10_000,
+            expires_at=float("inf"),
+        )
+    )
+    with pytest.raises(ApprovalRejectedError, match="not a finite timestamp"):
+        gate.request_approval(
+            "refund_payment", lambda _a: never_expires,
+            tool_name="refund_payment", arguments={"amount_inr": 8000},
+        )
+
+
+def test_truthy_non_bool_approved_never_approves():
+    refund, _delete, calls = make_harness(
+        lambda _a: fresh_decision(approved="false")  # type: ignore[arg-type]
+    )
+    with pytest.raises(GovernanceDenied, match="rejected"):
+        refund("a", 8000)
+    assert calls == []
 
 
 def test_real_clock_default_still_works():

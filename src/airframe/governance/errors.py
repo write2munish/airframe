@@ -3,11 +3,74 @@
 from __future__ import annotations
 
 import json
+import re
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from airframe.governance.approval import ApprovalDecision
+
+
+def _argument_value_strings(value: Any, out: set[str]) -> None:
+    """Collect string forms of argument values, recursively (#59)."""
+    if isinstance(value, dict):
+        for item in value.values():
+            _argument_value_strings(item, out)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            _argument_value_strings(item, out)
+    elif hasattr(value, "model_dump"):
+        _argument_value_strings(value.model_dump(), out)
+    elif isinstance(value, bool) or value is None:
+        return
+    else:
+        text = str(value)
+        # Short/common tokens ("a", "1", "red") would mangle reasons;
+        # values that can identify or leak are longer than that.
+        if len(text) >= 4:
+            out.add(text)
+
+
+def redact_argument_values(
+    text: str, arguments: dict[str, Any] | None
+) -> str:
+    """Strip raw argument values out of a reason/error string (#59).
+
+    Reasons land in persisted traces and adapter denial strings, so
+    they may carry tool names, reason codes and thresholds — never
+    customer ids, amounts or other argument values. Callers still
+    get ``GovernanceDenied.arguments`` programmatically.
+    """
+    if not text or not arguments:
+        return text
+    values: set[str] = set()
+    _argument_value_strings(arguments, values)
+    for value in sorted(values, key=len, reverse=True):
+        text = text.replace(value, "[redacted]")
+    # Pydantic renders floats as 9000.0 where the caller passed 9000.
+    return re.sub(r"\[redacted\]\.0\b", "[redacted]", text)
+
+
+def format_validation_error(err: Exception) -> str:
+    """Pydantic validation summary without ``input_value=`` (#59).
+
+    ``str(ValidationError)`` embeds the offending input, which can be
+    a secret or PII and would otherwise reach reasons and traces.
+    Field names, messages and error types are safe to keep.
+    """
+    errors = getattr(err, "errors", None)
+    if callable(errors):
+        try:
+            parts = []
+            for item in errors():
+                loc = ".".join(str(p) for p in item.get("loc", ())) or "?"
+                parts.append(f"{loc}: {item.get('msg', 'invalid')} "
+                             f"[{item.get('type', 'validation')}]")
+            if parts:
+                return "ValidationError: " + "; ".join(parts)
+        except Exception:
+            pass
+    return f"ValidationError: {type(err).__name__}"
 
 
 class GovernanceError(RuntimeError):
@@ -22,6 +85,7 @@ class DenialReason(str, Enum):
     carries one of these so callers never string-match messages.
     """
 
+    DENIED = "denied"  # generic: no specific code supplied
     NOT_ALLOWLISTED = "not_allowlisted"
     APPROVAL_REJECTED = "approval_rejected"
     APPROVAL_REQUIRED = "approval_required"
@@ -82,6 +146,22 @@ class ApprovalRequest(str):
     @property
     def tool_name(self) -> str:
         return self.tool
+
+
+class AuditWriteError(GovernanceError):
+    """The audit trace write failed.
+
+    ``result`` is the ToolExecutionResult when execution completed
+    (success or failure) before the write failed, else None. The
+    budget commit for a successful execution stands — a failed audit
+    write must not refund spend that actually happened (#61) — and
+    this error surfaces instead of the result so the failure is
+    never silent.
+    """
+
+    def __init__(self, message: str, result: Any = None) -> None:
+        super().__init__(message)
+        self.result = result
 
 
 class BudgetExceededError(GovernanceError):

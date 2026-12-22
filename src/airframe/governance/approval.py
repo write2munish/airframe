@@ -4,17 +4,65 @@ from __future__ import annotations
 
 import fnmatch
 import math
+import numbers
 import re
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, Callable, Iterable
 
 from airframe.governance.errors import (
     ApprovalRejectedError,
     ApprovalRequest,
     DenialReason,
+    redact_argument_values,
 )
+
+
+def _coerce_amount(value: Any) -> float | None:
+    """Numeric amount as float, or None if not a finite number.
+
+    Accepts int/float/Decimal/Fraction/any numbers.Real and numeric
+    strings — a Decimal("99999") amount must not bypass a threshold
+    just because it is not an int/float (#61). Bool is not an amount.
+    Non-finite values (NaN/inf, incl. Decimal) return None; a finite
+    magnitude too large for float returns inf so ceilings/thresholds
+    still bind it.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+    elif isinstance(value, numbers.Real):
+        if not math.isfinite(value):
+            return None
+    else:
+        return None
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
+def _is_nonfinite_number(value: Any) -> bool:
+    """True for NaN/inf in any numeric type (incl. Decimal/str)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return False
+    if isinstance(value, Decimal):
+        return not value.is_finite()
+    return isinstance(value, numbers.Real) and not math.isfinite(value)
 
 
 def _normalise_auth_methods(
@@ -69,7 +117,9 @@ class ApprovalRule:
 
     def __post_init__(self) -> None:
         for name, value in (("gt", self.gt), ("lt", self.lt)):
-            if value is not None and not math.isfinite(value):
+            if value is not None and (
+                isinstance(value, bool) or _coerce_amount(value) is None
+            ):
                 raise ValueError(f"ApprovalRule {name} must be finite")
         object.__setattr__(
             self,
@@ -83,19 +133,19 @@ class ApprovalRule:
         value = arguments[self.argument]
         if self.equals is not None:
             return bool(value == self.equals)
-        if isinstance(value, str):
-            try:
-                value = float(value)
-            except ValueError:
-                return False
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            return False
-        if not math.isfinite(value):
+        if _is_nonfinite_number(value):
             # NaN compares False against every threshold, so without this
             # a NaN amount would slip past the rule entirely. Force the
             # approval gate, which denies non-finite amounts outright.
             return True
-        if self.gt is not None and value > self.gt:
+        coerced = _coerce_amount(value)
+        if coerced is None:
+            return False
+        value = coerced
+        # Magnitude binds for gt thresholds (#57): a -20000 refund is
+        # as consequential as +20000 and must not slip under a
+        # gt=5000 approval rule by sign alone.
+        if self.gt is not None and abs(value) > self.gt:
             return True
         return self.lt is not None and value < self.lt
 
@@ -186,7 +236,9 @@ class ApprovalDecision:
             if delegation.tools is not None:
                 attrs["approval.delegation_tools"] = ",".join(delegation.tools)
             if delegation.max_amount is not None:
-                attrs["approval.delegation_max_amount"] = delegation.max_amount
+                attrs["approval.delegation_max_amount"] = float(
+                    delegation.max_amount
+                )
             expires = _iso(_to_epoch(delegation.expires_at))
             if expires is not None:
                 attrs["approval.delegation_expires_at"] = expires
@@ -262,7 +314,7 @@ class HumanApprovalGate:
                     "auth_method_amount_threshold requires allowed_auth_methods"
                 )
             if (
-                not math.isfinite(auth_method_amount_threshold)
+                _coerce_amount(auth_method_amount_threshold) is None
                 or auth_method_amount_threshold < 0
             ):
                 raise ValueError(
@@ -383,9 +435,16 @@ class HumanApprovalGate:
         if decision.approved is not True:
             # Only a literal True approves: a truthy non-bool such as
             # "false" must never read as a yes.
-            detail = f": {decision.reason}" if decision.reason else ""
+            # Never embed the request rendering: it contains raw
+            # argument values and reasons land in persisted traces
+            # (#59). Tool name + redacted callback reason only.
+            detail = (
+                f": {redact_argument_values(decision.reason, arguments)}"
+                if decision.reason else ""
+            )
             raise ApprovalRejectedError(
-                f"Operation rejected by human operator: '{action_description}'{detail}",
+                "Operation rejected by human operator: "
+                f"'{tool_name or request.tool}'{detail}",
                 decision=decision,
                 reason_code=DenialReason.APPROVAL_REJECTED,
                 tool=tool_name,
@@ -530,7 +589,7 @@ class HumanApprovalGate:
                 f"{list(delegation.tools or ())}"
             , DenialReason.DELEGATION_SCOPE)
         if delegation.max_amount is not None:
-            if not math.isfinite(delegation.max_amount):
+            if _coerce_amount(delegation.max_amount) is None:
                 deny("delegation max_amount is not a finite number", DenialReason.DELEGATION_CEILING)
             amount = self._call_amount(delegation.amount_argument, arguments)
             if amount is None:
@@ -540,23 +599,15 @@ class HumanApprovalGate:
                     "verified for this call; denying fail-closed"
                 , DenialReason.DELEGATION_CEILING)
             elif abs(amount) > delegation.max_amount:
+                # Threshold yes, argument value no (#59).
                 deny(
-                    f"amount {amount} exceeds delegation ceiling "
+                    "amount exceeds delegation ceiling "
                     f"{delegation.max_amount}"
                 , DenialReason.DELEGATION_CEILING)
 
     @staticmethod
     def _is_nonfinite_amount(value: Any) -> bool:
-        if isinstance(value, str):
-            try:
-                value = float(value)
-            except ValueError:
-                return False
-        return (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and not math.isfinite(value)
-        )
+        return _is_nonfinite_number(value)
 
     @staticmethod
     def _call_amount(
@@ -567,18 +618,10 @@ class HumanApprovalGate:
         for name in names:
             if name is None or name not in arguments:
                 continue
-            value = arguments[name]
-            if isinstance(value, str):
-                try:
-                    value = float(value)
-                except ValueError:
-                    return None
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                if not math.isfinite(value):
-                    return None
-                amounts.append(float(value))
-            else:
+            amount = _coerce_amount(arguments[name])
+            if amount is None:
                 return None
+            amounts.append(amount)
         if not amounts:
             return None
         # Auto-detection can match several amount-like arguments (a

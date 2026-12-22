@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import time
@@ -13,12 +14,17 @@ from airframe.governance import (
     ApprovalDecision,
     ApprovalRejectedError,
     ApprovalRequest,
+    AuditWriteError,
     BudgetExceededError,
     DenialReason,
     HumanApprovalGate,
     StallDetector,
 )
-from airframe.governance.errors import _AllowAllTools
+from airframe.governance.errors import (
+    _AllowAllTools,
+    format_validation_error,
+    redact_argument_values,
+)
 from airframe.sensors.tier2_semantic import ToolCallValidatorSensor
 from airframe.tools.registry import ToolNotFoundError, ToolRegistry
 
@@ -90,22 +96,28 @@ class ToolRunner:
                 tool_name, arguments, allowed_tools, pre_execute_callback
             )
         approval_attrs: dict[str, Any] = {}
-        with self.tracer.start_span(
+        span_ctx = self.tracer.start_span(
             f"tool:{tool_name}", kind="tool", attributes={"tool": tool_name}
-        ) as span:
-            try:
-                result = await self._execute(
-                    tool_name, arguments, allowed_tools, pre_execute_callback,
-                    approval_attrs,
-                )
-            except ApprovalRejectedError as err:
-                span.set_attribute("decision", "DENY")
-                span.set_attribute("reason", str(err))
-                span.set_attribute("reason_code", err.reason_code.value)
-                if err.decision is not None:
-                    for key, value in err.decision.trace_attributes().items():
-                        span.set_attribute(key, value)
-                raise
+        )
+        span = span_ctx.__enter__()
+        result: ToolExecutionResult | None = None
+        pending: BaseException | None = None
+        try:
+            result = await self._execute(
+                tool_name, arguments, allowed_tools, pre_execute_callback,
+                approval_attrs,
+            )
+        except ApprovalRejectedError as err:
+            span.set_attribute("decision", "DENY")
+            span.set_attribute("reason", str(err))
+            span.set_attribute("reason_code", err.reason_code.value)
+            if err.decision is not None:
+                for key, value in err.decision.trace_attributes().items():
+                    span.set_attribute(key, value)
+            pending = err
+        except BaseException as err:  # cancellation, stall, ...
+            pending = err
+        if result is not None:
             for key, value in approval_attrs.items():
                 span.set_attribute(key, value)
             span.set_attribute("decision", "ALLOW" if result.success else "DENY")
@@ -113,7 +125,26 @@ class ToolRunner:
                 span.set_attribute("reason", result.error)
             if result.reason_code is not None:
                 span.set_attribute("reason_code", result.reason_code.value)
-            return result
+        try:
+            span_ctx.__exit__(
+                type(pending) if pending is not None else None,
+                pending,
+                pending.__traceback__ if pending is not None else None,
+            )
+        except Exception as audit_err:
+            # The call already ran (or was denied); surface the audit
+            # failure with the result attached so the caller can keep
+            # the budget commit for a successful execution (#61)
+            # instead of refunding spend that actually happened.
+            raise AuditWriteError(
+                f"audit trace write failed for tool '{tool_name}': "
+                f"{type(audit_err).__name__}: {audit_err}",
+                result=result,
+            ) from audit_err
+        if pending is not None:
+            raise pending
+        assert result is not None
+        return result
 
     async def _execute(
         self,
@@ -126,7 +157,10 @@ class ToolRunner:
         args = dict(arguments or {})
         effective_allowed = allowed_tools if allowed_tools is not None else self.allowed_tools
 
-        canonical_sig = f"{tool_name}({json.dumps(args, sort_keys=True, default=str)})"
+        # Hash, never store raw argument values in stall signatures (#59).
+        canonical_sig = tool_name + ":" + hashlib.sha256(
+            json.dumps(args, sort_keys=True, default=str).encode()
+        ).hexdigest()
         start_t = time.perf_counter()
 
         # 1. Lookup tool
@@ -163,7 +197,7 @@ class ToolRunner:
             return ToolExecutionResult(
                 tool_name=tool_name,
                 success=False,
-                error=sensor_res.message,
+                error=redact_argument_values(sensor_res.message, args),
                 latency_ms=(time.perf_counter() - start_t) * 1000.0,
                 reason_code=(
                     DenialReason.NOT_ALLOWLISTED
@@ -176,18 +210,14 @@ class ToolRunner:
         # 3. Coerce arguments BEFORE approval: rules must see typed values,
         #    not raw strings ("99999" must not bypass a >5000 rule).
         try:
-            _model = reg_tool.args_model(**args)
-            # Preserve nested BaseModel instances: model_dump() would
-            # hand the tool plain dicts where it annotated models.
-            call_kwargs = {
-                name: getattr(_model, name) for name in type(_model).model_fields
-            }
-            call_kwargs.update(_model.__pydantic_extra__ or {})
+            call_kwargs = reg_tool.coerce_arguments(args)
         except Exception as validation_err:
             return ToolExecutionResult(
                 tool_name=tool_name,
                 success=False,
-                error=f"ValidationError: {validation_err}",
+                error=redact_argument_values(
+                    format_validation_error(validation_err), args
+                ),
                 latency_ms=(time.perf_counter() - start_t) * 1000.0,
                 reason_code=DenialReason.VALIDATION_ERROR,
                 arguments=args,
@@ -200,7 +230,7 @@ class ToolRunner:
         ):
             if self.approval_callback is None:
                 raise ApprovalRejectedError(
-                    f"Operation '{request}' requires interactive human approval, "
+                    f"Operation '{tool_name}' requires interactive human approval, "
                     "but no approval_callback was configured.",
                     reason_code=DenialReason.APPROVAL_REQUIRED,
                     tool=tool_name,
@@ -249,7 +279,9 @@ class ToolRunner:
             )
         except Exception as exec_err:
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
-            err_str = f"{type(exec_err).__name__}: {exec_err}"
+            err_str = redact_argument_values(
+                f"{type(exec_err).__name__}: {exec_err}", call_kwargs
+            )
             if self.stall_detector is not None:
                 self.stall_detector.record_attempt(
                     canonical_sig,

@@ -228,7 +228,15 @@ with tracer.start_span("agent_run", kind="root"):
 ```
 
 Span kinds: `root`, `supervisor`, `worker`, `model`, `tool`, `sensor`.
-Traces are durable JSONL; inspect with `airframe trace` (`--json` for CI).
+Traces are JSONL; inspect with `airframe trace` (`--json` for CI).
+Tracing is cheap by default: spans are buffered appends (no fsync
+per span; fsync on `tracer.flush()`/`close()`, or
+`AirframeTracer(fsync=True)` for per-span durability), in-memory
+retention is bounded (`max_spans=1000`), and the trace file is
+created lazily on the first span. On `Harness`, `trace=` is the
+canonical setting (`True`/`False`/a tracer; `tracer=` is a
+deprecated alias). A failed audit write after successful execution
+raises `AuditWriteError` and keeps the budget commit.
 
 ## Advanced: ToolRegistry / ToolRunner
 

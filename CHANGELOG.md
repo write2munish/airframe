@@ -28,6 +28,31 @@ All notable changes to Airframe are documented here. The format follows
   `errors.py`/`budget.py`/`approval.py` (circuit_breakers shim kept).
 
 ### Fixed
+- Pending-fixes sweep (#61): `Decimal`/`Fraction` amounts can no
+  longer bypass `ApprovalRule`, delegation ceilings or step-up
+  thresholds (Decimal NaN/Infinity fail closed); default-on tracing
+  no longer fsyncs per span, retains unbounded spans, or creates a
+  trace file per unused `Harness` (lazy file, bounded ring buffer,
+  fsync on `flush()`/`close()` or `AirframeTracer(fsync=True)`);
+  LangGraph async-only tools register their coroutine, not `_run`;
+  a failed audit write after successful execution keeps the budget
+  commit and surfaces `AuditWriteError` instead of refunding;
+  reservation-expiry audit/callback failures are logged, not fatal;
+  `trace=` is the canonical tracing setting (`tracer=` deprecated
+  alias); registry schema/annotation failures log warnings instead
+  of vanishing; `GovernanceDenied` defaults to kind `denied`, not
+  `approval_rejected`; `harness.check` and execution coerce
+  arguments through one shared path. `SECURITY.md` now lists
+  0.3.x as supported.
+- Numeric bypass (#57): `ApprovalRule(gt=...)` binds amount
+  magnitude, so a negative amount cannot slip under an approval
+  threshold (NaN/inf/decoy amounts were already denied).
+- Argument values no longer leak into denial reasons or persisted
+  traces (#59): approval-rejection, validation (no Pydantic
+  `input_value=`), execution-error and delegation-ceiling reasons
+  carry tool names, reason codes and thresholds only; stall
+  signatures are hashed; schema-guard details drop raw payloads.
+  `GovernanceDenied.arguments` remains available to the caller.
 - Empty allowlist no longer allows everything; NaN/inf budget
   ceilings, estimates and approval thresholds rejected;
   `Literal[...]` parameters no longer skipped from validation;

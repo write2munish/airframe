@@ -87,7 +87,7 @@ def govern_mcp_session(
             approval_callback=approval_callback,
             budget=budget,
             estimated_cost_usd=estimated_cost_usd,
-            tracer=tracer,
+            trace=True if tracer is None else tracer,
         )
     return GovernedMCPSession(
         session, harness,

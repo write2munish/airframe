@@ -68,7 +68,7 @@ def main() -> None:
             auth_method_amount_threshold=10_000,
         ),
         approval_callback=lambda _action: next(DECISIONS),
-        tracer=tracer,
+        trace=tracer,
     )
 
     @harness.govern

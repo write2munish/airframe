@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from airframe.governance import BudgetTracker, HumanApprovalGate
+from airframe.governance import ApprovalDecision, BudgetTracker, HumanApprovalGate
 from airframe.harness import GovernanceDenied, Harness
 from airframe.telemetry import AirframeTracer
 
@@ -66,7 +66,7 @@ def govern_mcp_session(
     session: Any,
     allowed_tools: list[str],
     approval_gate: HumanApprovalGate | None = None,
-    approval_callback: Callable[[str], bool] | None = None,
+    approval_callback: Callable[[str], bool | ApprovalDecision] | None = None,
     budget: BudgetTracker | None = None,
     estimated_cost_usd: float = 0.0,
     tracer: AirframeTracer | None = None,

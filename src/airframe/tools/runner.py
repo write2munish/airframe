@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from pydantic import BaseModel
 
 from airframe.governance.circuit_breakers import (
+    ApprovalDecision,
     ApprovalRejectedError,
     BudgetExceededError,
     HumanApprovalGate,
@@ -41,7 +42,7 @@ class ToolRunner:
         allowed_tools: list[str] | None = None,
         approval_gate: HumanApprovalGate | None = None,
         stall_detector: StallDetector | None = None,
-        approval_callback: Callable[[str], bool] | None = None,
+        approval_callback: Callable[[str], bool | ApprovalDecision] | None = None,
         tracer: AirframeTracer | None = None,
     ) -> None:
         self.registry = registry
@@ -71,17 +72,24 @@ class ToolRunner:
             return await self._execute(
                 tool_name, arguments, allowed_tools, pre_execute_callback
             )
+        approval_attrs: dict[str, Any] = {}
         with self.tracer.start_span(
             f"tool:{tool_name}", kind="tool", attributes={"tool": tool_name}
         ) as span:
             try:
                 result = await self._execute(
-                    tool_name, arguments, allowed_tools, pre_execute_callback
+                    tool_name, arguments, allowed_tools, pre_execute_callback,
+                    approval_attrs,
                 )
             except ApprovalRejectedError as err:
                 span.set_attribute("decision", "DENY")
                 span.set_attribute("reason", str(err))
+                if err.decision is not None:
+                    for key, value in err.decision.trace_attributes().items():
+                        span.set_attribute(key, value)
                 raise
+            for key, value in approval_attrs.items():
+                span.set_attribute(key, value)
             span.set_attribute("decision", "ALLOW" if result.success else "DENY")
             if result.error:
                 span.set_attribute("reason", result.error)
@@ -93,6 +101,7 @@ class ToolRunner:
         arguments: dict[str, Any] | None = None,
         allowed_tools: list[str] | None = None,
         pre_execute_callback: Callable[[], None] | None = None,
+        approval_attrs: dict[str, Any] | None = None,
     ) -> ToolExecutionResult:
         args = dict(arguments or {})
         effective_allowed = allowed_tools if allowed_tools is not None else self.allowed_tools
@@ -154,7 +163,12 @@ class ToolRunner:
                     f"Operation '{action_text}' requires interactive human approval, "
                     "but no approval_callback was configured."
                 )
-            self.approval_gate.request_approval(action_text, self.approval_callback)
+            decision = self.approval_gate.request_approval(
+                action_text, self.approval_callback,
+                tool_name=tool_name, arguments=call_kwargs,
+            )
+            if approval_attrs is not None:
+                approval_attrs.update(decision.trace_attributes())
 
         # 4b. Re-validate just before invocation: approval may have taken
         # longer than a budget hold's TTL. Deny here, before any side

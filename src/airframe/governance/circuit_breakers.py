@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
@@ -36,8 +38,18 @@ class RecursionDepthExceededError(GovernanceError):
 
 
 class ApprovalRejectedError(GovernanceError):
-    """Raised when a human rejects a flagged high-risk operation."""
-    pass
+    """Raised when a human rejects a flagged high-risk operation.
+
+    ``decision`` carries the identity-bound ApprovalDecision when one
+    was returned, so the audit trace can record who was denied and why
+    even though the call never executed.
+    """
+
+    def __init__(
+        self, message: str, decision: ApprovalDecision | None = None
+    ) -> None:
+        super().__init__(message)
+        self.decision = decision
 
 
 class Budget(BaseModel):
@@ -512,6 +524,96 @@ class ApprovalRule:
         return self.lt is not None and value < self.lt
 
 
+def _to_epoch(value: datetime | float | int | None) -> float | None:
+    """Normalise a timestamp to epoch seconds. Naive datetimes are UTC."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.timestamp()
+    return float(value)
+
+
+def _iso(epoch: float | None) -> str | None:
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class Delegation:
+    """The mandate an approver acts under: which tools, up to what
+    amount, until when. ``tools=None`` means any tool; entries may use
+    ``*`` wildcards. ``max_amount=None`` means no amount ceiling; when
+    set, the amount is read from ``amount_argument`` (auto-detected
+    from common names like ``amount_inr`` when not given) and a call
+    whose amount cannot be verified is denied — fail closed.
+    ``expires_at=None`` is a standing delegation.
+    """
+
+    tools: tuple[str, ...] | None = None
+    max_amount: float | None = None
+    amount_argument: str | None = None
+    expires_at: datetime | float | None = None
+    granted_by: str | None = None
+
+    def covers_tool(self, tool_name: str) -> bool:
+        if self.tools is None:
+            return True
+        return any(fnmatch.fnmatchcase(tool_name, pattern) for pattern in self.tools)
+
+
+@dataclass(frozen=True)
+class ApprovalDecision:
+    """Identity-bound approval: who approved, how they authenticated,
+    how fresh that authentication is, and under what delegation.
+
+    Return this from ``approval_callback`` instead of a plain bool to
+    get gate validation (expired delegation, out-of-scope tool, amount
+    above ceiling, stale auth) and an audit trace that names the
+    approver. Plain bool returns keep working unchanged. Never put
+    secrets (tokens, OTPs) in these fields — they land in the trace.
+    """
+
+    approved: bool = True
+    approver: str | None = None
+    auth_method: str | None = None
+    authenticated_at: datetime | float | None = None
+    delegation: Delegation | None = None
+    reason: str | None = None
+
+    def trace_attributes(self) -> dict[str, Any]:
+        """Audit-span attributes. Identity and mandate, never secrets."""
+        attrs: dict[str, Any] = {}
+        if self.approver is not None:
+            attrs["approval.approver"] = self.approver
+        if self.auth_method is not None:
+            attrs["approval.auth_method"] = self.auth_method
+        authenticated = _iso(_to_epoch(self.authenticated_at))
+        if authenticated is not None:
+            attrs["approval.authenticated_at"] = authenticated
+        if self.delegation is not None:
+            delegation = self.delegation
+            if delegation.tools is not None:
+                attrs["approval.delegation_tools"] = ",".join(delegation.tools)
+            if delegation.max_amount is not None:
+                attrs["approval.delegation_max_amount"] = delegation.max_amount
+            expires = _iso(_to_epoch(delegation.expires_at))
+            if expires is not None:
+                attrs["approval.delegation_expires_at"] = expires
+            if delegation.granted_by is not None:
+                attrs["approval.delegation_granted_by"] = delegation.granted_by
+        return attrs
+
+
+# Amount argument names auto-detected for delegation ceilings.
+_AMOUNT_ARGUMENTS = (
+    "amount", "amount_inr", "amount_usd", "amount_eur", "total_amount",
+    "total", "value", "price", "cost", "cost_usd",
+)
+
+
 class HumanApprovalGate:
     """Flags destructive actions and requests human confirmation.
 
@@ -519,6 +621,15 @@ class HumanApprovalGate:
     snake_case, camelCase and hyphenated forms. Argument values are
     never pattern-matched (``{"date_format": "ISO"}`` is not destructive);
     use ApprovalRule for argument-aware thresholds.
+
+    Identity-bound approval (#48): when the callback returns an
+    ApprovalDecision, the gate validates it before execution — expired
+    delegation, out-of-scope tool and amount above the delegation
+    ceiling deny. ``max_auth_age_seconds`` additionally denies stale
+    authentication (the SIM-swap shape: a perfectly enforced gate
+    approving for the wrong person on an old session), and
+    ``require_identity=True`` denies approvals that name no approver.
+    Both are opt-in; plain bool callbacks are unaffected unless set.
     """
 
     DEFAULT_SENSITIVE_PATTERNS = [
@@ -536,9 +647,17 @@ class HumanApprovalGate:
         self,
         sensitive_patterns: list[str] | None = None,
         rules: list[ApprovalRule] | None = None,
+        max_auth_age_seconds: float | None = None,
+        require_identity: bool = False,
+        _clock: Callable[[], float] = time.time,
     ) -> None:
+        if max_auth_age_seconds is not None and max_auth_age_seconds <= 0:
+            raise ValueError("max_auth_age_seconds must be positive or None")
         self.sensitive_patterns = sensitive_patterns or self.DEFAULT_SENSITIVE_PATTERNS
         self.rules = rules or []
+        self.max_auth_age_seconds = max_auth_age_seconds
+        self.require_identity = require_identity
+        self._clock = _clock
 
     @staticmethod
     def _normalise(name: str) -> str:
@@ -571,12 +690,120 @@ class HumanApprovalGate:
     def request_approval(
         self,
         action_description: str,
-        approval_callback: Callable[[str], bool],
-    ) -> bool:
-        """Request confirmation for an action via approval_callback."""
-        approved = approval_callback(action_description)
-        if not approved:
+        approval_callback: Callable[[str], bool | ApprovalDecision],
+        tool_name: str | None = None,
+        arguments: dict[str, Any] | None = None,
+    ) -> ApprovalDecision:
+        """Request confirmation via approval_callback and validate it.
+
+        The callback may return a plain bool (unchanged behaviour) or
+        an ApprovalDecision carrying approver identity, auth freshness
+        and delegation. Every denial raises ApprovalRejectedError
+        before execution, with the reason and the decision attached
+        for the audit trace.
+        """
+        raw = approval_callback(action_description)
+        if isinstance(raw, bool):
+            decision = ApprovalDecision(approved=raw)
+        elif isinstance(raw, ApprovalDecision):
+            decision = raw
+        else:
             raise ApprovalRejectedError(
-                f"Operation rejected by human operator: '{action_description}'"
+                "approval_callback must return bool or ApprovalDecision, "
+                f"got {type(raw).__name__}; denying fail-closed"
             )
-        return True
+        if not decision.approved:
+            detail = f": {decision.reason}" if decision.reason else ""
+            raise ApprovalRejectedError(
+                f"Operation rejected by human operator: '{action_description}'{detail}",
+                decision=decision,
+            )
+        self._validate_decision(decision, tool_name, arguments or {})
+        return decision
+
+    def _validate_decision(
+        self,
+        decision: ApprovalDecision,
+        tool_name: str | None,
+        arguments: dict[str, Any],
+    ) -> None:
+        """Identity, freshness and delegation checks. Deny = raise."""
+        now = self._clock()
+
+        def deny(reason: str) -> None:
+            raise ApprovalRejectedError(
+                f"Approval denied before execution: {reason}", decision=decision
+            )
+
+        if self.require_identity and not decision.approver:
+            deny("gate requires an identified approver, decision names none")
+
+        if self.max_auth_age_seconds is not None:
+            authenticated_at = _to_epoch(decision.authenticated_at)
+            if authenticated_at is None:
+                deny(
+                    "gate requires auth freshness "
+                    f"(max {self.max_auth_age_seconds:.0f}s) but the decision "
+                    "carries no authenticated_at"
+                )
+            age = now - authenticated_at  # type: ignore[operator]
+            if age < -60:
+                deny("authenticated_at is in the future; refusing to trust it")
+            if age > self.max_auth_age_seconds:
+                deny(
+                    f"stale authentication: approver authenticated {age:.0f}s ago, "
+                    f"gate allows {self.max_auth_age_seconds:.0f}s "
+                    f"(auth_method={decision.auth_method or 'unknown'}) — "
+                    "re-authenticate and approve again"
+                )
+
+        delegation = decision.delegation
+        if delegation is None:
+            return
+        expires_at = _to_epoch(delegation.expires_at)
+        if expires_at is not None and expires_at <= now:
+            deny(
+                f"delegation expired at {_iso(expires_at)}; "
+                f"approver {decision.approver or 'unknown'} no longer holds this mandate"
+            )
+        if tool_name is not None and not delegation.covers_tool(tool_name):
+            deny(
+                f"tool '{tool_name}' is outside the delegation scope "
+                f"{list(delegation.tools or ())}"
+            )
+        if delegation.max_amount is not None:
+            amount = self._call_amount(delegation, arguments)
+            if amount is None:
+                deny(
+                    "delegation caps amount at "
+                    f"{delegation.max_amount} but no amount argument could be "
+                    "verified for this call; denying fail-closed"
+                )
+            elif amount > delegation.max_amount:
+                deny(
+                    f"amount {amount} exceeds delegation ceiling "
+                    f"{delegation.max_amount}"
+                )
+
+    @staticmethod
+    def _call_amount(
+        delegation: Delegation, arguments: dict[str, Any]
+    ) -> float | None:
+        names = (
+            (delegation.amount_argument,)
+            if delegation.amount_argument
+            else _AMOUNT_ARGUMENTS
+        )
+        for name in names:
+            if name is None or name not in arguments:
+                continue
+            value = arguments[name]
+            if isinstance(value, str):
+                try:
+                    value = float(value)
+                except ValueError:
+                    return None
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return float(value)
+            return None
+        return None

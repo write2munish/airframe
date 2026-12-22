@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable
 
-from airframe.governance import BudgetTracker, HumanApprovalGate
+from airframe.governance import ApprovalDecision, BudgetTracker, HumanApprovalGate
 from airframe.harness import GovernanceDenied, Harness
 from airframe.telemetry import AirframeTracer
 
@@ -32,7 +32,7 @@ _INSTALL_HINT = (
 def govern_tools(
     tools: list[Any],
     allowed_tools: list[str],
-    approval_callback: Callable[[str], bool] | None = None,
+    approval_callback: Callable[[str], bool | ApprovalDecision] | None = None,
     budget: BudgetTracker | None = None,
     estimated_cost_usd: float = 0.0,
     approval_gate: HumanApprovalGate | None = None,

@@ -44,9 +44,9 @@ def test_rule_parseable_amounts_unchanged() -> None:
     assert rule.matches("refund_payment", {"amount_inr": Decimal("99999")})
     assert not rule.matches("refund_payment", {"amount_inr": 100})
     assert not rule.matches("refund_payment", {"amount_inr": "100"})
-    # Absent / None / bool semantics preserved (#61): not a bypass.
+    # Absent argument / bool semantics preserved (#61): not a bypass.
+    # Present-but-None is different: see test below.
     assert not rule.matches("refund_payment", {})
-    assert not rule.matches("refund_payment", {"amount_inr": None})
     assert not rule.matches("refund_payment", {"amount_inr": True})
     assert not rule.matches("other_tool", {"amount_inr": "99999x"})
 
@@ -55,6 +55,46 @@ def test_rule_equals_unchanged_by_unparseable() -> None:
     rule = ApprovalRule("set_mode", "mode", equals="danger")
     assert rule.matches("set_mode", {"mode": "danger"})
     assert not rule.matches("set_mode", {"mode": "safe"})
+    assert not rule.matches("set_mode", {"mode": None})
+
+
+def test_rule_matches_present_none_amount() -> None:
+    # A tool may treat None as "no limit"; present-but-None cannot prove
+    # it is under the threshold, so it requires approval like any other
+    # unparseable amount. Absent argument still does not match.
+    gt_rule = ApprovalRule("refund_payment", "amount_inr", gt=5000)
+    lt_rule = ApprovalRule("refund_payment", "amount_inr", lt=100)
+    assert gt_rule.matches("refund_payment", {"amount_inr": None})
+    assert lt_rule.matches("refund_payment", {"amount_inr": None})
+    assert not gt_rule.matches("refund_payment", {})
+    assert not lt_rule.matches("refund_payment", {})
+
+
+def test_none_amount_requires_approval_end_to_end() -> None:
+    calls: list[Any] = []
+    harness = Harness(
+        allowed_tools=["refund_payment"],
+        approval_gate=HumanApprovalGate(
+            rules=[ApprovalRule("refund_payment", "amount_inr", gt=5000)]
+        ),
+        approval_callback=lambda _req: False,
+        trace=False,
+    )
+
+    @harness.govern
+    def refund_payment(amount_inr: Any) -> str:
+        calls.append(amount_inr)
+        return "refunded"
+
+    with pytest.raises(GovernanceDenied) as excinfo:
+        refund_payment(amount_inr=None)
+    assert excinfo.value.kind is DenialReason.APPROVAL_REJECTED
+    assert calls == []
+
+    decision = harness.check("refund_payment", {"amount_inr": None})
+    assert not decision.allowed
+    assert decision.requires_approval
+    assert decision.reason_code is DenialReason.APPROVAL_REQUIRED
 
 
 @pytest.mark.parametrize("amount", ["99999x", {"value": 99999}, [99999]])

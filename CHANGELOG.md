@@ -31,8 +31,8 @@ All notable changes to Airframe are documented here. The format follows
 
 ### Fixed
 - Rule and audit failure (#63): an `ApprovalRule` argument that is
-  present but unreadable as a number (`"99999x"`, a dict/list from an
-  untyped/`Any`/`str` parameter) now requires approval instead of
+  present but unreadable as a number (`"99999x"`, `None`, a dict/list
+  from an untyped/`Any`/`str` parameter) now requires approval instead of
   skipping the rule; delegation ceilings and step-up thresholds
   already failed closed on the same shape. An unwritable audit
   trace (read-only filesystem, containers/serverless) now fails

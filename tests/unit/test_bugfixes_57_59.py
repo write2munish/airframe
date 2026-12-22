@@ -28,6 +28,23 @@ from airframe.telemetry import AirframeTracer, load_trace
 SECRET = "SECRET_PII_cust_9999"
 
 
+def _assert_trace_has_no_values(tracer: AirframeTracer, *values: str) -> None:
+    """No argument value in any span's name, error or attributes.
+
+    Parsed structurally: ids and nanosecond timestamps are excluded by
+    construction, so a value like "9000" cannot false-positive inside
+    an end_ns timestamp the way a raw-file substring search did.
+    """
+    spans = load_trace(tracer.trace_file)
+    assert spans  # trace exists and is parseable
+    for span in spans:
+        fields = [span.name, span.error or "", repr(span.attributes)]
+        for value in values:
+            assert all(value not in field for field in fields), (
+                f"{value!r} leaked into span {span.name!r}: {fields}"
+            )
+
+
 def _refund_harness(called: list, callback=None, **gate_kwargs) -> Harness:
     gate = HumanApprovalGate(
         rules=[ApprovalRule("refund_payment", "amount_inr", gt=5000)],
@@ -208,10 +225,7 @@ def test_59_approval_rejection_reason_and_trace_have_no_values(tmp_path) -> None
         assert "9000" not in exc.value.reason
         # Caller still gets arguments programmatically.
         assert exc.value.arguments["customer_id"] == SECRET
-    trace_text = tracer.trace_file.read_text()
-    assert SECRET not in trace_text
-    assert "9000" not in trace_text
-    assert load_trace(tracer.trace_file)  # parseable
+    _assert_trace_has_no_values(tracer, SECRET, "9000")
 
 
 def test_59_validation_reason_and_check_have_no_input_value(tmp_path) -> None:
@@ -233,7 +247,7 @@ def test_59_validation_reason_and_check_have_no_input_value(tmp_path) -> None:
     assert "input_value" not in exc.value.reason
     decision = harness.check("refund_payment", bad)
     assert SECRET not in decision.reason
-    assert SECRET not in tracer.trace_file.read_text()
+    _assert_trace_has_no_values(tracer, SECRET)
 
 
 def test_59_nested_argument_values_not_in_trace(tmp_path) -> None:
@@ -258,7 +272,7 @@ def test_59_nested_argument_values_not_in_trace(tmp_path) -> None:
             tags=[SECRET, "x"],
         )
     assert SECRET not in exc.value.reason
-    assert SECRET not in tracer.trace_file.read_text()
+    _assert_trace_has_no_values(tracer, SECRET)
 
 
 def test_59_execution_error_redacts_argument_values(tmp_path) -> None:
@@ -277,7 +291,7 @@ def test_59_execution_error_redacts_argument_values(tmp_path) -> None:
         charge(customer_id=SECRET, amount_inr=12345)
     assert SECRET not in exc.value.reason
     assert "12345" not in exc.value.reason
-    assert SECRET not in tracer.trace_file.read_text()
+    _assert_trace_has_no_values(tracer, SECRET)
 
 
 def test_59_no_callback_reason_has_no_values() -> None:

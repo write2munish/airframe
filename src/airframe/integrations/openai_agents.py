@@ -69,7 +69,7 @@ def govern_tools(
             approval_callback=approval_callback or (lambda _action: False),
             budget=budget,
             estimated_cost_usd=estimated_cost_usd,
-            tracer=tracer,
+            trace=True if tracer is None else tracer,
         )
 
     def make_governed(tool: Any) -> Any:

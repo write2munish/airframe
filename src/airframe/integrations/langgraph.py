@@ -63,10 +63,17 @@ def govern_tools(
             approval_callback=approval_callback or (lambda _action: False),
             budget=budget,
             estimated_cost_usd=estimated_cost_usd,
-            tracer=tracer,
+            trace=True if tracer is None else tracer,
         )
     for tool in tools:
-        func = getattr(tool, "func", None) or getattr(tool, "_run", None)
+        # Async-only tools have func=None and a coroutine; registering
+        # their inherited _run (which demands a config arg) breaks
+        # every governed call (#61). Prefer the real callable.
+        func = (
+            getattr(tool, "func", None)
+            or getattr(tool, "coroutine", None)
+            or getattr(tool, "_run", None)
+        )
         if func is None:
             raise TypeError(f"Cannot govern tool {tool!r}: no callable found")
         harness.registry.register(func, name=tool.name)

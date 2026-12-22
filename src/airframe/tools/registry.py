@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import json
+import logging
 import typing
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -17,6 +18,8 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, create_model
 
 ToolPhase = Literal["discovery", "execution", "verification"]
+
+logger = logging.getLogger(__name__)
 
 
 class ToolNotFoundError(KeyError):
@@ -42,6 +45,21 @@ class RegisteredTool:
     spec: ToolSpec
     fn: Callable[..., Any]
     args_model: type[BaseModel]
+
+    def coerce_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Validate/coerce raw arguments exactly as execution will.
+
+        The one coercion path (#61): ``Harness.check`` and the runner
+        both use this, so a dry run can never disagree with the call
+        (nested models stay models; Decimal stays Decimal).
+        Raises the Pydantic validation error on invalid input.
+        """
+        model = self.args_model(**arguments)
+        call_kwargs = {
+            name: getattr(model, name) for name in type(model).model_fields
+        }
+        call_kwargs.update(model.__pydantic_extra__ or {})
+        return call_kwargs
 
 
 def _is_json_schema_friendly(annotation: Any) -> bool:
@@ -75,6 +93,10 @@ def _build_args_model(tool_name: str, fn: Callable[..., Any]) -> tuple[type[Base
     try:
         hints = typing.get_type_hints(fn)
     except Exception:
+        logger.warning(
+            "get_type_hints failed for tool %r; falling back to raw "
+            "annotations", tool_name, exc_info=True,
+        )
         hints = {}
 
     sig = inspect.signature(fn)
@@ -99,6 +121,11 @@ def _build_args_model(tool_name: str, fn: Callable[..., Any]) -> tuple[type[Base
             try:
                 ann = eval(ann, fn.__globals__)  # noqa: S307 - own annotation
             except Exception:
+                logger.warning(
+                    "could not resolve annotation %r for %s.%s; "
+                    "validating as Any", ann, tool_name, param_name,
+                    exc_info=True,
+                )
                 ann = Any
 
         # Skip non-JSON-serializable injected dependencies with defaults (e.g. client: AsyncClient | None = None)
@@ -134,7 +161,10 @@ def _build_args_model(tool_name: str, fn: Callable[..., Any]) -> tuple[type[Base
     try:
         model_cls.model_rebuild(_types_namespace=namespace)
     except Exception:
-        pass
+        logger.warning(
+            "args model rebuild failed for tool %r; validation may "
+            "defer to first use", tool_name, exc_info=True,
+        )
     return model_cls, required_params
 
 
@@ -165,7 +195,13 @@ class ToolRegistry:
             input_schema = args_model.model_json_schema()
         except Exception:
             # Locally-defined nested models validate fine but cannot
-            # always render JSON schema; never fail registration.
+            # always render JSON schema; never fail registration —
+            # but say so, don't swallow it (#61).
+            logger.warning(
+                "JSON schema generation failed for tool %r; "
+                "registering with empty input_schema", tool_name,
+                exc_info=True,
+            )
             input_schema = {}
 
         spec = ToolSpec(
@@ -224,6 +260,11 @@ class ToolRegistry:
         """Return ToolSpec metadata for all tools or a filtered whitelist."""
         if names is None:
             return [entry.spec for entry in self._tools.values()]
+        missing = [n for n in names if n not in self._tools]
+        if missing:
+            logger.warning(
+                "list_specs: unknown tool names ignored: %s", missing
+            )
         return [self.get(n).spec for n in names if n in self._tools]
 
     def to_prompt_schema(self, names: list[str] | None = None) -> str:

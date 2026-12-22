@@ -1,7 +1,14 @@
-"""Hierarchical Observability & Distributed Tracing (FR-14).
+"""Hierarchical audit tracing.
 
-Provides W3C-compatible trace_id/span_id propagation across asyncio tasks using contextvars,
-durable JSONL span streaming with fsync, and an optional OpenTelemetry API bridge.
+W3C-compatible trace_id/span_id propagation across asyncio tasks using
+contextvars, JSONL span streaming, and an optional OpenTelemetry bridge.
+
+Cost defaults (#61): tracing is on by default in ``Harness``, so it
+must be cheap — no fsync per span (buffered append, flushed to the OS
+per span; fsync on ``flush()``/``close()`` or opt-in ``fsync=True``),
+in-memory spans bounded by ``max_spans``, and the trace directory/file
+created lazily on the first span, so constructing a ``Harness`` that
+never runs creates nothing.
 """
 
 from __future__ import annotations
@@ -10,9 +17,10 @@ import os
 import threading
 import time
 import uuid
+from collections import deque
 from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TextIO
 
 from pydantic import BaseModel, Field
 
@@ -133,18 +141,18 @@ class _SpanContext:
             error=err_str,
             attributes=self.attributes,
         )
-        self.tracer.record_span(record)
-
-        if self._otel_cm is not None:
-            try:
-                self._otel_cm.__exit__(exc_type, exc_val, exc_tb)
-            except Exception:
-                pass
-
-        if self._span_token is not None:
-            _CURRENT_SPAN_ID.reset(self._span_token)
-        if self._tracer_token is not None:
-            _CURRENT_TRACER.reset(self._tracer_token)
+        try:
+            self.tracer.record_span(record)
+        finally:
+            if self._otel_cm is not None:
+                try:
+                    self._otel_cm.__exit__(exc_type, exc_val, exc_tb)
+                except Exception:
+                    pass
+            if self._span_token is not None:
+                _CURRENT_SPAN_ID.reset(self._span_token)
+            if self._tracer_token is not None:
+                _CURRENT_TRACER.reset(self._tracer_token)
 
     async def __aenter__(self) -> _SpanContext:
         return self.__enter__()
@@ -154,19 +162,34 @@ class _SpanContext:
 
 
 class AirframeTracer:
-    """Streams hierarchical execution spans to durable JSONL trace files."""
+    """Streams hierarchical execution spans to a JSONL trace file.
+
+    ``fsync=False`` (default): each span is written and flushed to the
+    OS, but not fsynced — fsync happens on ``flush()``/``close()``.
+    Pass ``fsync=True`` for per-span durability at per-span cost.
+    ``max_spans`` bounds in-memory retention (ring buffer; the file
+    keeps everything). ``None`` retains all spans in memory.
+    The trace directory and file are created lazily on first span.
+    """
 
     def __init__(
         self,
         trace_dir: str | Path = ".airframe/traces",
         trace_id: str | None = None,
+        *,
+        fsync: bool = False,
+        max_spans: int | None = 1000,
     ) -> None:
+        if max_spans is not None and max_spans < 0:
+            raise ValueError("max_spans must be >= 0 or None")
         self.trace_id = trace_id or uuid.uuid4().hex
         self.trace_dir = Path(trace_dir).resolve()
-        self.trace_dir.mkdir(parents=True, exist_ok=True)
         self.trace_file = self.trace_dir / f"{self.trace_id}.jsonl"
+        self.fsync = fsync
+        self.max_spans = max_spans
         self._lock = threading.Lock()
-        self._spans: list[SpanRecord] = []
+        self._spans: deque[SpanRecord] = deque(maxlen=max_spans)
+        self._file: TextIO | None = None
         self._otel_tracer = _try_get_otel_tracer()
 
     def start_span(
@@ -178,18 +201,55 @@ class AirframeTracer:
         """Create a span context manager inheriting parent_span_id from contextvars."""
         return _SpanContext(tracer=self, name=name, kind=kind, attributes=attributes)
 
+    def _ensure_open_locked(self) -> TextIO:
+        if self._file is None:
+            self.trace_dir.mkdir(parents=True, exist_ok=True)
+            self._file = self.trace_file.open("a", encoding="utf-8")
+        return self._file
+
     def record_span(self, record: SpanRecord) -> None:
-        """Persist a finished span atomically to the JSONL trace log."""
+        """Append a finished span to the JSONL trace log.
+
+        Write errors propagate: a failed audit write must surface,
+        never silently drop the record of a governed call.
+        """
         line = record.model_dump_json() + "\n"
         with self._lock:
             self._spans.append(record)
-            with self.trace_file.open("a", encoding="utf-8") as f:
-                f.write(line)
-                f.flush()
+            f = self._ensure_open_locked()
+            f.write(line)
+            f.flush()
+            if self.fsync:
                 os.fsync(f.fileno())
 
+    def flush(self) -> None:
+        """Flush buffered spans to disk (flush + fsync)."""
+        with self._lock:
+            if self._file is not None:
+                self._file.flush()
+                os.fsync(self._file.fileno())
+
+    def close(self) -> None:
+        """Flush (with fsync) and close the trace file. Idempotent;
+        recording after close reopens lazily."""
+        with self._lock:
+            if self._file is not None:
+                try:
+                    self._file.flush()
+                    os.fsync(self._file.fileno())
+                finally:
+                    self._file.close()
+                    self._file = None
+
+    def __enter__(self) -> "AirframeTracer":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
     def get_spans(self) -> list[SpanRecord]:
-        """Return in-memory list of recorded spans."""
+        """Return retained in-memory spans (bounded by ``max_spans``;
+        the JSONL file holds the full trace)."""
         with self._lock:
             return list(self._spans)
 

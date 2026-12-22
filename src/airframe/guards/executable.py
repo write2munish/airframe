@@ -7,6 +7,7 @@ from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, Field, ValidationError
 
+from airframe.governance.errors import format_validation_error
 from airframe.guards.json_payload import extract_json_payload
 
 T = TypeVar("T", bound=BaseModel)
@@ -94,8 +95,18 @@ class ExecutableGuard(Generic[T]):
         except ValidationError as err:
             raise GuardViolationError(
                 guard_name="SchemaContractGuard",
-                message=f"Output fails schema '{self.schema.__name__}': {err}",
-                details={"errors": err.errors(), "raw_json": clean_json},
+                # No input_value / raw payload in message or details:
+                # both can carry secrets into logs and traces (#59).
+                message=(
+                    f"Output fails schema '{self.schema.__name__}': "
+                    f"{format_validation_error(err)}"
+                ),
+                details={
+                    "errors": [
+                        {k: v for k, v in e.items() if k not in ("input", "url", "ctx")}
+                        for e in err.errors()
+                    ]
+                },
             ) from err
 
     def to_sensor(self) -> Any:

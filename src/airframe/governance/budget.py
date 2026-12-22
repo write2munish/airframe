@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -12,6 +13,8 @@ from typing import TYPE_CHECKING, Callable
 from pydantic import BaseModel, ConfigDict, Field
 
 from airframe.governance.errors import BudgetExceededError, StallDetectedError
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from airframe.telemetry import AirframeTracer
@@ -150,24 +153,41 @@ class BudgetTracker:
         return expired
 
     def _emit_expired(self, expired: list[BudgetReservation]) -> None:
-        """Audit-trace expiry events. Called WITHOUT self._lock held."""
+        """Audit-trace expiry events. Called WITHOUT self._lock held.
+
+        Guarded (#61): the holds are already released, so a tracer or
+        callback failure must not break the reserve/check that swept
+        them — but it is logged, never swallowed silently.
+        """
         for r in expired:
             if self.tracer is not None:
-                with self.tracer.start_span(
-                    "budget:reservation_expired", kind="tool",
-                    attributes={"event": "reservation_expired"},
-                ) as span:
-                    span.set_attribute("decision", "EXPIRED")
-                    span.set_attribute("reservation_id", r.reservation_id)
-                    span.set_attribute("label", r.label)
-                    span.set_attribute("tokens", r.tokens)
-                    span.set_attribute("cost_usd", r.cost_usd)
-                    span.set_attribute(
-                        "reason", "reservation TTL elapsed before reconcile/refund; "
-                        "hold released back to budget",
+                try:
+                    with self.tracer.start_span(
+                        "budget:reservation_expired", kind="tool",
+                        attributes={"event": "reservation_expired"},
+                    ) as span:
+                        span.set_attribute("decision", "EXPIRED")
+                        span.set_attribute("reservation_id", r.reservation_id)
+                        span.set_attribute("label", r.label)
+                        span.set_attribute("tokens", r.tokens)
+                        span.set_attribute("cost_usd", r.cost_usd)
+                        span.set_attribute(
+                            "reason", "reservation TTL elapsed before reconcile/refund; "
+                            "hold released back to budget",
+                        )
+                except Exception:
+                    logger.exception(
+                        "failed to audit-trace reservation expiry %s",
+                        r.reservation_id,
                     )
             if self.on_reservation_expired is not None:
-                self.on_reservation_expired(r)
+                try:
+                    self.on_reservation_expired(r)
+                except Exception:
+                    logger.exception(
+                        "on_reservation_expired callback failed for %s",
+                        r.reservation_id,
+                    )
 
     def sweep_expired(self) -> list[BudgetReservation]:
         """Release any expired reservations now; returns those released.

@@ -30,6 +30,7 @@ import functools
 import inspect
 import math
 import threading
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
@@ -37,13 +38,18 @@ from airframe.governance import (
     ApprovalDecision,
     ApprovalRejectedError,
     ApprovalRequest,
+    AuditWriteError,
     BudgetExceededError,
     BudgetTracker,
     DenialReason,
     HumanApprovalGate,
     StallDetector,
 )
-from airframe.governance.errors import _AllowAllTools
+from airframe.governance.errors import (
+    _AllowAllTools,
+    format_validation_error,
+    redact_argument_values,
+)
 from airframe.telemetry import AirframeTracer
 from airframe.tools import ToolRegistry, ToolRunner
 
@@ -68,7 +74,9 @@ class GovernanceDenied(Exception):
     ) -> None:
         super().__init__(message)
         # One denial type: kind (alias reason_code), reason, trace_id.
-        self.kind = kind or reason_code or DenialReason.APPROVAL_REJECTED
+        # Generic DENIED when unspecified — defaulting to
+        # APPROVAL_REJECTED mislabels every other denial (#61).
+        self.kind = kind or reason_code or DenialReason.DENIED
         self.reason_code = self.kind
         self.reason = message
         self.trace_id = trace_id
@@ -128,8 +136,11 @@ class Harness:
         estimated_cost_usd: float = 0.0,
         tracer: AirframeTracer | Literal[False] | None = None,
         stall_detector: StallDetector | None = None,
-        trace: bool | AirframeTracer = True,
+        trace: bool | AirframeTracer | None = None,
     ) -> None:
+        # ``trace`` is canonical (#61): True (default) = local JSONL
+        # audit, False = off, or an AirframeTracer instance.
+        # ``tracer=`` is a deprecated alias for the same setting.
         if allowed_tools is None:
             raise ValueError(
                 "allowed_tools is required: pass an explicit list "
@@ -139,15 +150,30 @@ class Harness:
             raise ValueError("estimated_cost_usd must be finite and >= 0")
         self.registry = ToolRegistry()
         self._approval_required_tools: set[str] = set()
-        # Audit on by default (trace=True); explicit opt-out only.
         if tracer is not None:
-            resolved_tracer = None if tracer is False else tracer
+            warnings.warn(
+                "Harness(tracer=...) is deprecated; use trace=... "
+                "(True, False, or an AirframeTracer)",
+                DeprecationWarning, stacklevel=2,
+            )
+            alias = None if tracer is False else tracer
+            if trace is not None and trace is not alias and not (
+                trace is True and alias is not None
+            ):
+                raise ValueError(
+                    "pass only one of trace= and tracer= (deprecated alias)"
+                )
+            resolved_tracer = alias
         elif trace is False:
             resolved_tracer = None
         elif isinstance(trace, AirframeTracer):
             resolved_tracer = trace
-        else:
+        elif trace is None or trace is True:
             resolved_tracer = AirframeTracer()
+        else:
+            raise ValueError(
+                "trace must be True, False, or an AirframeTracer"
+            )
         self.tracer = resolved_tracer
         self.runner = ToolRunner(
             registry=self.registry,
@@ -191,9 +217,13 @@ class Harness:
             )
         reg_tool = self.registry.get(name)
         try:
-            call_kwargs = reg_tool.args_model(**args).model_dump()
+            # Same coercion as execution (#61): check and call agree.
+            call_kwargs = reg_tool.coerce_arguments(args)
         except Exception as err:
-            return deny(DenialReason.VALIDATION_ERROR, f"ValidationError: {err}")
+            return deny(
+                DenialReason.VALIDATION_ERROR,
+                redact_argument_values(format_validation_error(err), args),
+            )
         if (
             self.budget is not None
             and self.estimated_cost_usd > 0
@@ -258,6 +288,20 @@ class Harness:
             result = await self.runner.execute(
                 name, arguments, pre_execute_callback=renew_reservation
             )
+        except AuditWriteError as err:
+            # Execution completed but its audit record failed to
+            # write: the spend happened, so the commit stands —
+            # refunding would un-spend real money (#61). Surface
+            # the audit failure either way.
+            if self.budget is not None and reservation is not None:
+                if err.result is not None and err.result.success:
+                    self.budget.reconcile(
+                        reservation, input_tokens=0, output_tokens=0,
+                        cost_usd=self.estimated_cost_usd,
+                    )
+                else:
+                    self.budget.refund(reservation)
+            raise
         except ApprovalRejectedError as err:
             if self.budget is not None:
                 self.budget.refund(reservation)

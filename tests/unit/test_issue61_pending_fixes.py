@@ -255,7 +255,7 @@ def test_emit_expired_guarded(tmp_path, caplog) -> None:
 
 def test_security_md_current() -> None:
     text = (Path(__file__).parents[2] / "SECURITY.md").read_text()
-    assert "0.3.x" in text
+    assert "0.4.x" in text
     assert "0.1.x" not in text
 
 

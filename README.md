@@ -137,6 +137,8 @@ Every capability has a runnable example, 0 API keys unless noted:
 | [`pii_redaction.py`](examples/pii_redaction.py) | PII redaction/block (`[pii]` extra + spaCy model) |
 | [`sensors_and_guards.py`](examples/sensors_and_guards.py) | Sensor tiers, custom sensor, payload guards |
 | [`budget_and_traces.py`](examples/budget_and_traces.py) | Budget lifecycle + audit traces |
+| [`budget_reservation_expiry.py`](examples/budget_reservation_expiry.py) | Hung budget hold expires on TTL, audit span records release |
+| [`developer_front_door.py`](examples/developer_front_door.py) | `harness.check()` dry-run, typed denials by `kind`, adapter constructor |
 | [`identity_bound_approval.py`](examples/identity_bound_approval.py) | Who approved, under what delegation: stale-auth / expired-delegation denials |
 | [`mcp_governance.py`](examples/mcp_governance.py) | MCP tool calls governed, mock server, 0 keys |
 | [`openai_agents_governance.py`](examples/openai_agents_governance.py) | Governance mounted on OpenAI Agents SDK tools, 0 keys |

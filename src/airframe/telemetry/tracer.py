@@ -24,6 +24,8 @@ from typing import Any, Literal, TextIO
 
 from pydantic import BaseModel, Field
 
+from airframe.governance.errors import AuditWriteError
+
 SpanKind = Literal["root", "supervisor", "worker", "model", "tool", "sensor"]
 SpanStatus = Literal["OK", "ERROR"]
 
@@ -206,6 +208,32 @@ class AirframeTracer:
             self.trace_dir.mkdir(parents=True, exist_ok=True)
             self._file = self.trace_file.open("a", encoding="utf-8")
         return self._file
+
+    def ensure_writable(self) -> None:
+        """Fail closed before execution if the trace cannot be written.
+
+        Tracing is on by default, so on a read-only filesystem
+        (containers, serverless) the first governed call would
+        otherwise execute the tool and only then error on the audit
+        write — and a retrying framework would run the tool twice
+        (#63). Opening the trace file here, before any side effect,
+        surfaces that as an AuditWriteError naming the path and the
+        ``trace=False`` opt-out. Idempotent and cheap once open;
+        construction stays lazy (an unused Harness creates nothing).
+        """
+        with self._lock:
+            if self._file is not None:
+                return
+            try:
+                self._ensure_open_locked()
+            except OSError as err:
+                raise AuditWriteError(
+                    "audit trace is not writable: "
+                    f"{self.trace_file} ({type(err).__name__}: {err}); "
+                    "refusing to execute without an audit record — "
+                    "point trace_dir at a writable location or pass "
+                    "trace=False to disable audit tracing explicitly"
+                ) from err
 
     def record_span(self, record: SpanRecord) -> None:
         """Append a finished span to the JSONL trace log.

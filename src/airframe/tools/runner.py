@@ -95,6 +95,9 @@ class ToolRunner:
             return await self._execute(
                 tool_name, arguments, allowed_tools, pre_execute_callback
             )
+        # Fail closed before execution if the audit trace cannot be
+        # written, rather than erroring after the side effect (#63).
+        self.tracer.ensure_writable()
         approval_attrs: dict[str, Any] = {}
         span_ctx = self.tracer.start_span(
             f"tool:{tool_name}", kind="tool", attributes={"tool": tool_name}

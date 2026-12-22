@@ -143,9 +143,11 @@ class ApprovalRule:
             # Present but unreadable as a number ("99999x", a dict, a
             # list from an untyped/Any/str parameter): it cannot prove
             # it is under the threshold, so require approval instead
-            # of waving it past the rule (#63). None (absent amount)
-            # and bool (never an amount, #61) keep their semantics.
-            if value is None or isinstance(value, bool):
+            # of waving it past the rule (#63). Present-but-None is
+            # the same: a tool may treat None as "no limit". Only an
+            # absent argument (handled above) and bool (never an
+            # amount, #61) do not match.
+            if isinstance(value, bool):
                 return False
             return self.gt is not None or self.lt is not None
         value = coerced

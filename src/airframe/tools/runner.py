@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -21,6 +22,7 @@ from airframe.governance import (
     StallDetector,
 )
 from airframe.governance.errors import (
+    AuditPolicy,
     _AllowAllTools,
     format_validation_error,
     redact_argument_values,
@@ -30,6 +32,8 @@ from airframe.tools.registry import ToolNotFoundError, ToolRegistry
 
 if TYPE_CHECKING:
     from airframe.telemetry import AirframeTracer
+
+logger = logging.getLogger("airframe")
 
 
 class ToolExecutionResult(BaseModel):
@@ -60,7 +64,13 @@ class ToolRunner:
         approval_callback: Callable[[ApprovalRequest], bool | ApprovalDecision] | None = None,
         tracer: AirframeTracer | None = None,
         approval_required_tools: set[str] | None = None,
+        audit_policy: AuditPolicy = "fail_closed",
     ) -> None:
+        if audit_policy not in ("fail_closed", "best_effort"):
+            raise ValueError(
+                "audit_policy must be 'fail_closed' or 'best_effort'"
+            )
+        self.audit_policy = audit_policy
         self.registry = registry
         # Fail closed: None and [] both deny everything. Allow every
         # registered tool only via the explicit ALLOW_ALL_TOOLS.
@@ -97,7 +107,23 @@ class ToolRunner:
             )
         # Fail closed before execution if the audit trace cannot be
         # written, rather than erroring after the side effect (#63).
-        self.tracer.ensure_writable()
+        # The preflight is one-time (once the file is open it cannot
+        # prove later writes succeed), so audit_policy (#65) also
+        # governs mid-run write failures below: fail_closed surfaces
+        # AuditWriteError; best_effort logs and proceeds unaudited.
+        try:
+            self.tracer.ensure_writable()
+        except AuditWriteError:
+            if self.audit_policy != "best_effort":
+                raise
+            logger.warning(
+                "audit trace not writable for tool '%s'; executing "
+                "without an audit record (audit_policy='best_effort')",
+                tool_name,
+            )
+            return await self._execute(
+                tool_name, arguments, allowed_tools, pre_execute_callback
+            )
         approval_attrs: dict[str, Any] = {}
         span_ctx = self.tracer.start_span(
             f"tool:{tool_name}", kind="tool", attributes={"tool": tool_name}
@@ -135,6 +161,18 @@ class ToolRunner:
                 pending.__traceback__ if pending is not None else None,
             )
         except Exception as audit_err:
+            if self.audit_policy == "best_effort":
+                # Mid-run write failure (disk full, closed handle):
+                # the call's outcome stands, the record may not.
+                logger.warning(
+                    "audit trace write failed for tool '%s' (%s: %s); "
+                    "continuing (audit_policy='best_effort')",
+                    tool_name, type(audit_err).__name__, audit_err,
+                )
+                if pending is not None:
+                    raise pending
+                assert result is not None
+                return result
             # The call already ran (or was denied); surface the audit
             # failure with the result attached so the caller can keep
             # the budget commit for a successful execution (#61)

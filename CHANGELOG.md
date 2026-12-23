@@ -6,6 +6,26 @@ All notable changes to Airframe are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Denial report (#51): `airframe report [path] [--json] [--top N]`
+  and `airframe.report.build_denial_report(paths)` aggregate audit
+  traces into decisions and denials by `reason_code` kind, tool and
+  reason, for tuning allowlists/approval rules from evidence.
+  Example: `examples/denial_report.py`.
+- Audit policy (#65): `audit_policy="fail_closed"` (default) or
+  `"best_effort"` on `Harness`, `ToolRunner` and every adapter,
+  governing both the pre-execution trace write-check and mid-run
+  write failures. New `DenialReason.AUDIT_WRITE_FAILED`; adapters
+  return it as a `DENIED [audit_write_failed]` tool result instead
+  of crashing. `Harness.flush()`/`close()` (plus context-manager
+  support) delegate to the tracer. Adapters accept canonical
+  `trace=`; their `tracer=` is now a deprecated alias.
+
+### Documentation
+- PII redaction documented as best-effort in README and API docs
+  (#65): recognizers miss entities; block mode / upstream handling
+  for hard requirements.
+
 ## [0.4.0] - 2026-12-22
 
 ### Security

@@ -1,4 +1,4 @@
-"""Airframe CLI: demo, info, trace. Governance core only."""
+"""Airframe CLI: demo, info, trace, report. Governance core only."""
 
 from __future__ import annotations
 
@@ -104,6 +104,54 @@ def trace(
     for node in tree.get("roots", []):
         render(node, root)
     console.print(root)
+
+
+@app.command()
+def report(
+    path: Optional[str] = typer.Argument(
+        None, help="Trace file or directory (default: .airframe/traces)."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Export JSON."),
+    top: int = typer.Option(10, "--top", help="Top denial reasons to show."),
+) -> None:
+    """Aggregate denials by kind/tool/reason from audit traces.
+
+    Tune allowlists and approval rules from evidence: which tools
+    get denied, under which reason_code, and why.
+    """
+    from airframe.report import build_denial_report
+
+    target = Path(path) if path else Path(".airframe/traces")
+    if not target.exists():
+        console.print("[red]No traces found.[/red]")
+        raise typer.Exit(code=1)
+    data = build_denial_report([target], top_reasons=top)
+    if json_output:
+        console.print_json(json.dumps(data))
+        return
+    decisions = data["decisions"]
+    console.print(
+        f"[bold]Denial report[/bold] — {len(data['files'])} trace file(s), "
+        f"{data['spans']} spans"
+    )
+    console.print(
+        "Decisions: "
+        + (", ".join(f"{k} {v}" for k, v in decisions.items()) or "none")
+    )
+    if data["malformed_lines"]:
+        console.print(f"[yellow]Malformed lines skipped: "
+                      f"{data['malformed_lines']}[/yellow]")
+    for title, key in (("Denials by kind", "denials_by_kind"),
+                       ("Denials by tool", "denials_by_tool")):
+        counts = data[key]
+        if counts:
+            console.print(f"\n[bold]{title}:[/bold]")
+            for name, count in counts.items():
+                console.print(f"  {count:>5}  {name}")
+    if data["top_denial_reasons"]:
+        console.print("\n[bold]Top denial reasons:[/bold]")
+        for item in data["top_denial_reasons"]:
+            console.print(f"  {item['count']:>5}  {item['reason']}")
 
 
 if __name__ == "__main__":

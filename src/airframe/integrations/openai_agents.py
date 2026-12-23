@@ -24,10 +24,17 @@ from typing import Any, Callable, Literal
 from airframe.governance import (
     ApprovalDecision,
     ApprovalRequest,
+    AuditPolicy,
+    AuditWriteError,
     BudgetTracker,
     HumanApprovalGate,
 )
-from airframe.harness import GovernanceDenied, Harness
+from airframe.harness import (
+    GovernanceDenied,
+    Harness,
+    denial_text,
+    resolve_adapter_trace,
+)
 from airframe.telemetry import AirframeTracer
 
 _INSTALL_HINT = (
@@ -49,6 +56,8 @@ def govern_tools(
     estimated_cost_usd: float = 0.0,
     approval_gate: HumanApprovalGate | None = None,
     tracer: AirframeTracer | Literal[False] | None = None,
+    trace: bool | AirframeTracer | None = None,
+    audit_policy: AuditPolicy = "fail_closed",
 ) -> list[Any]:
     """Return governed copies of OpenAI Agents SDK function tools.
 
@@ -69,7 +78,8 @@ def govern_tools(
             approval_callback=approval_callback or (lambda _action: False),
             budget=budget,
             estimated_cost_usd=estimated_cost_usd,
-            trace=True if tracer is None else tracer,
+            trace=resolve_adapter_trace(trace, tracer),
+            audit_policy=audit_policy,
         )
 
     def make_governed(tool: Any) -> Any:
@@ -90,8 +100,8 @@ def govern_tools(
             token = _current_ctx.set(ctx)
             try:
                 return await harness.call(tool.name, arguments)
-            except GovernanceDenied as err:
-                return f"DENIED by Airframe governance [{err.reason_code.value}]: {err}"
+            except (GovernanceDenied, AuditWriteError) as err:
+                return denial_text(err)
             finally:
                 _current_ctx.reset(token)
 

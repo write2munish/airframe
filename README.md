@@ -70,8 +70,13 @@ def refund_payment(account_id: str, amount_inr: float) -> dict: ...
 
 Dry-run policy without executing: `harness.check("refund_payment", {...})`
 returns the decision and reason. Audit tracing is on by default
-(local JSONL, `airframe trace`); `trace=False` disables it.
-`@harness.govern(requires_approval=True)` always pauses for a human.
+(local JSONL, `airframe trace`); `trace=False` disables it. If the
+trace cannot be written, execution refuses by default
+(`audit_policy="fail_closed"`); pass `audit_policy="best_effort"` to
+log a warning and execute anyway. `harness.flush()` / `harness.close()`
+fsync and close the trace file. Aggregate denials to tune policy with
+`airframe report`. `@harness.govern(requires_approval=True)` always
+pauses for a human.
 
 Or mount it on LangGraph tools you already have
 (`pip install 'airframe-harness[langgraph]'`):
@@ -143,6 +148,7 @@ Every capability has a runnable example, 0 API keys unless noted:
 | [`mcp_governance.py`](examples/mcp_governance.py) | MCP tool calls governed, mock server, 0 keys |
 | [`openai_agents_governance.py`](examples/openai_agents_governance.py) | Governance mounted on OpenAI Agents SDK tools, 0 keys |
 | [`crewai_governance.py`](examples/crewai_governance.py) | Governance mounted on CrewAI tools, 0 keys |
+| [`denial_report.py`](examples/denial_report.py) | Aggregate denials by kind/tool from audit traces (`airframe report`) |
 
 ## CLI
 
@@ -150,6 +156,7 @@ Every capability has a runnable example, 0 API keys unless noted:
 airframe demo        # flagship denial proof, 0 keys
 airframe info        # version and governance surface
 airframe trace       # latest audit trace tree (--json for CI)
+airframe report      # denials by kind/tool/reason (--json for CI)
 ```
 
 ## Documentation
@@ -188,7 +195,11 @@ traces, LangGraph + MCP mounting, PII redaction, shared Harness pipeline. Next, 
 4. ~~OpenTelemetry packaging~~ — shipped the optional bridge as an installable extra
 
 Honest limits today: budget gating is in-process (ADR 0002); approval is
-synchronous (durable pause/resume is roadmap). Starter issues track each item.
+synchronous (durable pause/resume is roadmap). PII redaction is
+best-effort: Presidio recognizers miss entities, especially unusual
+formats and non-English text, so redacted output is not a guarantee
+that no PII remains — use block mode or keep PII out of the prompt for
+hard requirements. Starter issues track each item.
 
 ## Developing
 

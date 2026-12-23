@@ -28,6 +28,7 @@ import asyncio
 import contextvars
 import functools
 import inspect
+import logging
 import math
 import threading
 import warnings
@@ -46,12 +47,50 @@ from airframe.governance import (
     StallDetector,
 )
 from airframe.governance.errors import (
+    AuditPolicy,
     _AllowAllTools,
     format_validation_error,
     redact_argument_values,
 )
 from airframe.telemetry import AirframeTracer
 from airframe.tools import ToolRegistry, ToolRunner
+
+logger = logging.getLogger("airframe")
+
+
+def denial_text(err: BaseException) -> str:
+    """Render a governance failure as an adapter denial string.
+
+    Adapters return this to the agent instead of crashing the
+    framework loop — including ``AuditWriteError`` (#65), which
+    carries the distinct ``audit_write_failed`` kind so the agent
+    does not mistake it for an ordinary policy denial.
+    """
+    if isinstance(err, GovernanceDenied):
+        return f"DENIED by Airframe governance [{err.kind.value}]: {err}"
+    return (
+        f"DENIED by Airframe governance "
+        f"[{DenialReason.AUDIT_WRITE_FAILED.value}]: {err}"
+    )
+
+
+def resolve_adapter_trace(
+    trace: bool | AirframeTracer | None,
+    tracer: AirframeTracer | Literal[False] | None,
+) -> bool | AirframeTracer:
+    """Canonical ``trace=`` for adapters; ``tracer=`` deprecated (#65)."""
+    if tracer is not None:
+        warnings.warn(
+            "tracer=... is deprecated; use trace=... "
+            "(True, False, or an AirframeTracer)",
+            DeprecationWarning, stacklevel=3,
+        )
+        if trace is not None:
+            raise ValueError(
+                "pass only one of trace= and tracer= (deprecated alias)"
+            )
+        return tracer
+    return True if trace is None else trace
 
 
 class GovernanceDenied(Exception):
@@ -137,7 +176,11 @@ class Harness:
         tracer: AirframeTracer | Literal[False] | None = None,
         stall_detector: StallDetector | None = None,
         trace: bool | AirframeTracer | None = None,
+        audit_policy: AuditPolicy = "fail_closed",
     ) -> None:
+        # audit_policy (#65): "fail_closed" (default) refuses to
+        # execute when the audit trace cannot be written;
+        # "best_effort" logs a warning and executes anyway.
         # ``trace`` is canonical (#61): True (default) = local JSONL
         # audit, False = off, or an AirframeTracer instance.
         # ``tracer=`` is a deprecated alias for the same setting.
@@ -175,6 +218,7 @@ class Harness:
                 "trace must be True, False, or an AirframeTracer"
             )
         self.tracer = resolved_tracer
+        self.audit_policy = audit_policy
         self.runner = ToolRunner(
             registry=self.registry,
             allowed_tools=allowed_tools,
@@ -183,6 +227,7 @@ class Harness:
             tracer=resolved_tracer,
             stall_detector=stall_detector,
             approval_required_tools=self._approval_required_tools,
+            audit_policy=audit_policy,
         )
         self.budget = budget
         if budget is not None and resolved_tracer is not None and budget.tracer is None:
@@ -254,8 +299,19 @@ class Harness:
         if self.tracer is not None:
             # Write-check the audit trace before reserving budget or
             # executing: on a read-only filesystem this fails closed
-            # before any side effect instead of after it (#63).
-            self.tracer.ensure_writable()
+            # before any side effect instead of after it (#63),
+            # unless audit_policy="best_effort" (#65).
+            try:
+                self.tracer.ensure_writable()
+            except AuditWriteError:
+                if self.audit_policy != "best_effort":
+                    raise
+                logger.warning(
+                    "audit trace not writable for tool '%s'; executing "
+                    "without an audit record "
+                    "(audit_policy='best_effort')",
+                    name,
+                )
         reservation = None
         if self.budget is not None and self.estimated_cost_usd > 0:
             try:
@@ -266,13 +322,29 @@ class Harness:
             except BudgetExceededError as err:
                 tracer = self.runner.tracer
                 if tracer is not None:
-                    with tracer.start_span(
-                        f"tool:{name}", kind="tool", attributes={"tool": name}
-                    ) as span:
-                        span.set_attribute("decision", "DENY")
-                        span.set_attribute("reason", str(err))
-                        span.set_attribute(
-                            "reason_code", DenialReason.BUDGET_EXCEEDED.value
+                    try:
+                        with tracer.start_span(
+                            f"tool:{name}", kind="tool",
+                            attributes={"tool": name},
+                        ) as span:
+                            span.set_attribute("decision", "DENY")
+                            span.set_attribute("reason", str(err))
+                            span.set_attribute(
+                                "reason_code",
+                                DenialReason.BUDGET_EXCEEDED.value,
+                            )
+                    except Exception as audit_err:
+                        if self.audit_policy != "best_effort":
+                            raise AuditWriteError(
+                                "audit trace write failed for tool "
+                                f"'{name}': {type(audit_err).__name__}: "
+                                f"{audit_err}"
+                            ) from audit_err
+                        logger.warning(
+                            "audit trace write failed for tool '%s' "
+                            "(%s: %s); continuing "
+                            "(audit_policy='best_effort')",
+                            name, type(audit_err).__name__, audit_err,
                         )
                 raise GovernanceDenied(
                     str(err),
@@ -402,3 +474,26 @@ class Harness:
         if func is not None:
             return self.wrap(func)
         return lambda f: self.wrap(f, **kwargs)
+
+    def flush(self) -> None:
+        """Flush buffered audit spans to disk (flush + fsync).
+
+        No-op when tracing is off. Call before process exit if the
+        last spans must survive a crash; spans are otherwise flushed
+        to the OS per span but not fsynced (#61).
+        """
+        if self.tracer is not None:
+            self.tracer.flush()
+
+    def close(self) -> None:
+        """Flush and close the audit trace file. Idempotent; no-op
+        when tracing is off. Recording after close reopens lazily,
+        so a closed harness remains usable."""
+        if self.tracer is not None:
+            self.tracer.close()
+
+    def __enter__(self) -> "Harness":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()

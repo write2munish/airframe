@@ -5,7 +5,13 @@ from __future__ import annotations
 import json
 import re
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
+
+#: What happens when the audit trace cannot be written (#65).
+#: ``fail_closed`` (default): refuse to execute without an audit
+#: record. ``best_effort``: log a warning and execute anyway — the
+#: call proceeds, the audit record may be missing.
+AuditPolicy = Literal["fail_closed", "best_effort"]
 
 if TYPE_CHECKING:
     from airframe.governance.approval import ApprovalDecision
@@ -101,6 +107,7 @@ class DenialReason(str, Enum):
     TOOL_NOT_FOUND = "tool_not_found"
     VALIDATION_ERROR = "validation_error"
     EXECUTION_ERROR = "execution_error"
+    AUDIT_WRITE_FAILED = "audit_write_failed"
 
 
 class _AllowAllTools:

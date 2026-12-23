@@ -179,13 +179,21 @@ sensor = PresidioPIISensor(
     custom_patterns={"ACCOUNT_ID": r"acct_\d+"},
 )
 result = await sensor.evaluate(text)
-result.diagnostics["redacted_text"]    # safe for prompt/log/trace
+result.diagnostics["redacted_text"]    # redacted (best-effort, see below)
 result.diagnostics["entity_counts"]    # types + counts, never values
 ```
 
 Default entities: PERSON, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD,
 IBAN_CODE, IN_AADHAAR, IN_PAN, IP_ADDRESS. (URL is opt-in: its recognizer fetches the Public Suffix List over the network.)
 Example: [`examples/pii_redaction.py`](../examples/pii_redaction.py).
+
+Redaction is **best-effort**, not a guarantee: recognizers miss
+entities (unusual formats, names without context, non-English text),
+and a low `score_threshold` trades false positives for recall.
+Diagnostics carry entity types and counts only, never values. For
+hard requirements use `mode="block"`, add `custom_patterns` for your
+own ID formats, and keep PII out of prompts/logs upstream — do not
+treat `redacted_text` as certified clean.
 
 ## Guards: payload bounds + schema
 
@@ -235,8 +243,24 @@ per span; fsync on `tracer.flush()`/`close()`, or
 retention is bounded (`max_spans=1000`), and the trace file is
 created lazily on the first span. On `Harness`, `trace=` is the
 canonical setting (`True`/`False`/a tracer; `tracer=` is a
-deprecated alias). A failed audit write after successful execution
-raises `AuditWriteError` and keeps the budget commit.
+deprecated alias, on adapters too). A failed audit write after
+successful execution raises `AuditWriteError` and keeps the budget
+commit. `audit_policy="fail_closed"` (default, on `Harness`,
+`ToolRunner` and every adapter) refuses to execute when the trace
+cannot be written — checked before execution, and mid-run write
+failures surface the same way; `audit_policy="best_effort"` logs a
+warning and executes anyway, accepting a missing audit record.
+Adapters render an audit failure to the agent as
+`DENIED by Airframe governance [audit_write_failed]: ...` instead of
+crashing the framework loop. `harness.flush()` fsyncs buffered
+spans; `harness.close()` flushes and closes (idempotent, no-op with
+`trace=False`; `Harness` is also a context manager).
+
+Aggregate denials across traces to tune allowlists/approval rules:
+`airframe report [path] [--json] [--top N]`, or
+`airframe.report.build_denial_report(paths)` returning decisions and
+denials by `reason_code` kind, tool and reason. Example:
+[`examples/denial_report.py`](../examples/denial_report.py).
 
 ## Advanced: ToolRegistry / ToolRunner
 
@@ -255,11 +279,12 @@ vocabulary as `GovernanceDenied`; human rejection raises
 airframe demo     # flagship denial proof, 0 API keys
 airframe info     # version and governance surface
 airframe trace    # latest audit trace tree
+airframe report   # denials by kind/tool/reason (--json for CI)
 ```
 
 ## OpenAI Agents SDK
 
-`airframe.integrations.openai_agents.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., tracer=...)`
+`airframe.integrations.openai_agents.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., trace=..., audit_policy=...)`
 (extra: `airframe-harness[openai-agents]`) returns governed copies of
 function tools for an `Agent`. Denied calls never execute; the agent
 receives a `DENIED by Airframe governance: ...` result. See
@@ -267,7 +292,7 @@ receives a `DENIED by Airframe governance: ...` result. See
 
 ## CrewAI
 
-`airframe.integrations.crewai.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., tracer=...)`
+`airframe.integrations.crewai.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., trace=..., audit_policy=...)`
 (extra: `airframe-harness[crewai]`) returns governed copies of CrewAI
 tools. Denied calls never execute; the agent receives a
 `DENIED by Airframe governance: ...` result. See

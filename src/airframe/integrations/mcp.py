@@ -20,10 +20,17 @@ from typing import Any, Callable, Literal
 from airframe.governance import (
     ApprovalDecision,
     ApprovalRequest,
+    AuditPolicy,
+    AuditWriteError,
     BudgetTracker,
     HumanApprovalGate,
 )
-from airframe.harness import GovernanceDenied, Harness
+from airframe.harness import (
+    GovernanceDenied,
+    Harness,
+    denial_text,
+    resolve_adapter_trace,
+)
 from airframe.telemetry import AirframeTracer
 
 
@@ -52,8 +59,8 @@ class GovernedMCPSession:
             self._harness.registry.register(_forward, name=name)
         try:
             return await self._harness.call(name, args)
-        except GovernanceDenied as err:
-            text = f"DENIED by Airframe governance [{err.reason_code.value}]: {err}"
+        except (GovernanceDenied, AuditWriteError) as err:
+            text = denial_text(err)
             try:
                 from mcp.types import CallToolResult, TextContent
 
@@ -76,6 +83,8 @@ def govern_mcp_session(
     budget: BudgetTracker | None = None,
     estimated_cost_usd: float = 0.0,
     tracer: AirframeTracer | Literal[False] | None = None,
+    trace: bool | AirframeTracer | None = None,
+    audit_policy: AuditPolicy = "fail_closed",
 ) -> GovernedMCPSession:
     """Return a governed wrapper around an MCP client session."""
     if harness is None:
@@ -87,7 +96,8 @@ def govern_mcp_session(
             approval_callback=approval_callback,
             budget=budget,
             estimated_cost_usd=estimated_cost_usd,
-            trace=True if tracer is None else tracer,
+            trace=resolve_adapter_trace(trace, tracer),
+            audit_policy=audit_policy,
         )
     return GovernedMCPSession(
         session, harness,

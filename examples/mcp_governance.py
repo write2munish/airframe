@@ -37,7 +37,7 @@ async def main() -> None:
         approval_callback=lambda _action: False,
         budget=BudgetTracker(max_cost_usd=1.00),
         estimated_cost_usd=0.05,
-        tracer=AirframeTracer(),
+        trace=AirframeTracer(),
     )
     print("ALLOW ", await session.call_tool("get_balance", {"account_id": "acct_42"}))
     print("ALLOW ", await session.call_tool(

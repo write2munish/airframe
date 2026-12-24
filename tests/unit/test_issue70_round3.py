@@ -209,25 +209,31 @@ def test_price_id_and_count_are_not_amounts() -> None:
     assert not gate.requires_approval("charge", {"fee_waived": True})
 
 
-def test_minor_units_normalise_in_auto_detection() -> None:
+def test_minor_units_compare_raw_in_auto_detection() -> None:
+    # Reverted (#70 blockers): x0.01 normalisation made a
+    # cents-denominated threshold 100x laxer. Raw comparison
+    # over-triggers beside a major-unit amount but fails closed.
     gate = HumanApprovalGate(
         allowed_auth_methods={"passkey"},
         auth_method_amount_threshold=100,
     )
-    # amount=5 beside amount_cents=900 binds as 9, not 900.
-    assert not gate.requires_approval(
+    assert gate.requires_approval(
         "charge", {"amount": 5, "amount_cents": 900})
     assert gate.requires_approval("charge", {"amount_cents": 20_000})
-    # Delegation ceiling likewise.
-    decision = HumanApprovalGate().request_approval(
-        "charge",
-        lambda _r: ApprovalDecision(
-            approver="m", delegation=Delegation(max_amount=100)),
-        tool_name="charge",
-        arguments={"amount": 5, "amount_cents": 900},
+    assert not gate.requires_approval("charge", {"amount_cents": 90})
+    # Delegation ceiling likewise raw.
+    with pytest.raises(Exception) as excinfo:
+        HumanApprovalGate().request_approval(
+            "charge",
+            lambda _r: ApprovalDecision(
+                approver="m", delegation=Delegation(max_amount=100)),
+            tool_name="charge",
+            arguments={"amount": 5, "amount_cents": 900},
+        )
+    assert getattr(excinfo.value, "reason_code", None) is (
+        DenialReason.DELEGATION_CEILING
     )
-    assert decision.approved
-    # Explicitly named minor-unit rule still compares raw.
+    # Explicitly named minor-unit rule compares raw.
     rule = ApprovalRule("charge", "amount_cents", gt=500_000)
     assert rule.matches("charge", {"amount_cents": 900_000})
     assert not rule.matches("charge", {"amount_cents": 900})

@@ -28,10 +28,15 @@ from airframe.governance.errors import (
     format_validation_error,
     redact_argument_values,
     safe_json_dumps,
+    validate_audit_policy,
     validate_str_collection,
 )
 from airframe.sensors.tier2_semantic import ToolCallValidatorSensor
-from airframe.tools.registry import ToolNotFoundError, ToolRegistry
+from airframe.tools.registry import (
+    ToolNotFoundError,
+    ToolRegistry,
+    run_in_daemon_thread,
+)
 
 if TYPE_CHECKING:
     from airframe.telemetry import AirframeTracer
@@ -72,11 +77,7 @@ class ToolRunner:
         approval_required_tools: set[str] | None = None,
         audit_policy: AuditPolicy = "fail_closed",
     ) -> None:
-        if audit_policy not in ("fail_closed", "best_effort"):
-            raise ValueError(
-                "audit_policy must be 'fail_closed' or 'best_effort'"
-            )
-        self.audit_policy = audit_policy
+        self.audit_policy = validate_audit_policy(audit_policy)
         self.registry = registry
         # Fail closed: None and [] both deny everything. Allow every
         # registered tool only via the explicit ALLOW_ALL_TOOLS.
@@ -200,7 +201,11 @@ class ToolRunner:
                 span.set_attribute("decision", "CANCELLED")
                 span.set_attribute("reason", "call cancelled")
             elif isinstance(err, StallDetectedError):
-                span.set_attribute("decision", "DENY")
+                # Executed-then-stalled is ERROR, not DENY: denial
+                # reports must not count it as a refusal (#70).
+                span.set_attribute(
+                    "decision", "ERROR" if err.executed else "DENY"
+                )
                 span.set_attribute(
                     "reason_code", DenialReason.STALL_DETECTED.value
                 )
@@ -291,6 +296,17 @@ class ToolRunner:
         ).hexdigest()
         start_t = time.perf_counter()
 
+        # 0. Open stall breaker denies before anything executes:
+        # raising only after each executed failure never stopped
+        # the loop (#70).
+        if self.stall_detector is not None:
+            try:
+                self.stall_detector.check()
+            except StallDetectedError as err:
+                err.executed = False
+                err.tool_name = tool_name
+                raise
+
         # 1. Allowlist before lookup, matching Harness.check():
         # a non-allowlisted name is NOT_ALLOWLISTED whether or not
         # it happens to be registered (and registry contents are
@@ -376,10 +392,13 @@ class ToolRunner:
             )
 
         # 4. Human-in-the-Loop approval gate check for destructive operations
-        request = ApprovalRequest(tool_name, call_kwargs)
         if tool_name in self.approval_required_tools or (
             self.approval_gate.requires_approval(tool_name, call_kwargs)
         ):
+            # Built only when approval is actually required: it
+            # deep-copies and JSON-renders the arguments, a
+            # per-call cost on every governed call (#70).
+            request = ApprovalRequest(tool_name, call_kwargs)
             if self.approval_callback is None:
                 raise ApprovalRejectedError(
                     f"Operation '{tool_name}' requires interactive human approval, "
@@ -402,9 +421,10 @@ class ToolRunner:
                     tool_name=tool_name, arguments=call_kwargs,
                 )
             else:
-                decision = await asyncio.to_thread(
+                decision = await run_in_daemon_thread(
                     self.approval_gate.request_approval,
                     request, self.approval_callback,
+                    _pending_kind="approval",
                     tool_name=tool_name, arguments=call_kwargs,
                 )
             if approval_attrs is not None:
@@ -428,7 +448,6 @@ class ToolRunner:
 
         # 5. Invoke with coerced arguments
         try:
-
             output = await reg_tool.invoke(call_kwargs)
 
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
@@ -443,7 +462,43 @@ class ToolRunner:
                 latency_ms=elapsed_ms,
                 executed=True,
             )
-        except Exception as exec_err:
+        except BaseException as exec_err:
+            if not isinstance(exec_err, Exception):
+                # Cancellation/interrupt during execution: outcome
+                # unknown. Mark it so budget settlement does not
+                # refund spend that may have happened; a pending
+                # worker future (sync tool) settles on completion.
+                exec_err._airframe_executed_started = True  # type: ignore[attr-defined]
+                pending = getattr(
+                    exec_err, "_airframe_pending_future", None
+                )
+                if pending is not None and self.stall_detector is not None:
+                    def _record_pending(fut: Any) -> None:
+                        result = (
+                            None if fut.cancelled() or fut.exception()
+                            else fut.result()
+                        )
+                        if inspect.isawaitable(result):
+                            close = getattr(result, "close", None)
+                            if callable(close):
+                                close()
+                            return
+                        try:
+                            self._record_stall(
+                                canonical_sig,
+                                success=not fut.cancelled()
+                                and fut.exception() is None,
+                                error_message=(
+                                    None if fut.exception() is None
+                                    else type(fut.exception()).__name__
+                                ),
+                                executed=True, tool_name=tool_name,
+                            )
+                        except StallDetectedError:
+                            pass  # breaker open; next call denies
+
+                    pending.add_done_callback(_record_pending)
+                raise
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
             err_str = redact_argument_values(
                 f"{type(exec_err).__name__}: {exec_err}", call_kwargs

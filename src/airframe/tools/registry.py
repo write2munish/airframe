@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextvars
 import importlib.util
 import inspect
 import json
 import logging
 import sys
+import threading
 import typing
 import uuid
 from dataclasses import dataclass, field
@@ -42,6 +44,66 @@ class ToolSpec(BaseModel):
     is_async: bool = False
     required_params: list[str] = Field(default_factory=list)
     input_schema: dict[str, Any] = Field(default_factory=dict)
+
+
+
+async def run_in_daemon_thread(
+    fn: Callable[..., Any], *args: Any,
+    _pending_kind: str = "tool", **kwargs: Any,
+) -> Any:
+    """Run a sync callable off the event loop on a daemon thread.
+
+    ``asyncio.to_thread`` uses the loop's executor: non-daemon
+    threads that delay interpreter/asyncio shutdown while an
+    orphaned (cancelled-away-from) tool keeps running (#70).
+    A daemon thread cannot hold the process hostage.
+
+    On cancellation the thread keeps running (it cannot be
+    killed); the pending future is attached to the CancelledError
+    as ``_airframe_pending_future`` so the caller can hold budget
+    settlement until the worker outcome is known instead of
+    refunding spend that is still happening.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Any] = loop.create_future()
+
+    def _complete(result: Any, error: BaseException | None) -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    def _run() -> None:
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException as err:  # noqa: BLE001 - propagated
+            error: BaseException | None = err
+            result = None
+        else:
+            error = None
+        try:
+            loop.call_soon_threadsafe(_complete, result, error)
+        except RuntimeError:
+            pass  # loop closed; nobody is waiting any more
+
+    ctx = contextvars.copy_context()
+    threading.Thread(
+        target=lambda: ctx.run(_run),
+        name="airframe-sync-tool", daemon=True,
+    ).start()
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError as err:
+        # Retrieve the eventual exception even if nobody settles
+        # from it, so it never logs as never-retrieved.
+        future.add_done_callback(
+            lambda f: None if f.cancelled() else f.exception()
+        )
+        err._airframe_pending_future = future  # type: ignore[attr-defined]
+        err._airframe_pending_kind = _pending_kind  # type: ignore[attr-defined]
+        raise
 
 
 def is_async_callable(fn: Callable[..., Any]) -> bool:
@@ -132,11 +194,13 @@ class RegisteredTool:
         if is_async_callable(self.fn):
             output = self.fn(*positional, **kwargs)
         else:
-            # Sync tools run in a worker thread: a slow/blocking
-            # tool must not freeze the event loop for every other
-            # request. Cancellation of the awaiting task propagates;
-            # the thread itself cannot be killed and may complete.
-            output = await asyncio.to_thread(
+            # Sync tools run in a daemon worker thread: a slow/
+            # blocking tool must not freeze the event loop, and
+            # an orphaned thread must not delay shutdown.
+            # Cancellation propagates with the pending future
+            # attached; the thread may still complete its side
+            # effect, so settlement waits for its outcome (#70).
+            output = await run_in_daemon_thread(
                 self.fn, *positional, **kwargs
             )
         if inspect.isawaitable(output):

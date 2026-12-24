@@ -530,6 +530,34 @@ class BudgetTracker:
         finally:
             self._emit_expired(expired)
 
+    def pin(self, reservation: BudgetReservation | None) -> bool:
+        """Stop a hold expiring while its call is executing (#70).
+
+        TTL expiry reclaims holds from hung/abandoned calls, but a
+        call known to be in flight must keep its budget: expiring
+        mid-run freed the hold, another call reserved against it,
+        and the pair overspent the ceiling. Pinning clears the
+        expiry until reconcile/refund settles the hold. Returns
+        False if the hold is no longer active.
+        """
+        if reservation is None:
+            return False
+        if not isinstance(reservation, BudgetReservation):
+            raise ValueError(
+                "reservation must be a BudgetReservation or None, "
+                f"got {type(reservation).__name__}"
+            )
+        with self._lock:
+            active = self._active_reservations.get(
+                reservation.reservation_id
+            )
+            if active is None:
+                return False
+            self._active_reservations[reservation.reservation_id] = replace(
+                active, expires_at=None
+            )
+            return True
+
     def _pop_reservation_locked(self, reservation: BudgetReservation) -> bool:
         """Remove an active reservation while holding self._lock (idempotent)."""
         active = self._active_reservations.pop(reservation.reservation_id, None)
@@ -747,7 +775,10 @@ class StallDetector:
     Trips on ``stall_threshold`` consecutive failures — same
     signature, alternating tools, or varying arguments alike: an
     agent failing every call is stalled however it shuffles the
-    calls. A success resets the streak.
+    calls. A success resets the streak. Once tripped the breaker
+    is OPEN: further calls are denied before execution (raising
+    only after each executed failure never stopped the loop,
+    #70) until ``reset()`` is called by the operator.
     """
 
     def __init__(self, stall_threshold: int = 3) -> None:
@@ -761,6 +792,26 @@ class StallDetector:
         self._last_signature: str | None = None
         self._consecutive_failures: int = 0
         self._same_signature_failures: int = 0
+
+    @property
+    def is_open(self) -> bool:
+        """True once tripped: calls deny pre-execution until reset."""
+        return self._consecutive_failures >= self.stall_threshold
+
+    def reset(self) -> None:
+        """Close the breaker (operator intervention / new task)."""
+        self._consecutive_failures = 0
+        self._same_signature_failures = 0
+        self._last_signature = None
+
+    def check(self) -> None:
+        """Raise StallDetectedError if the breaker is open."""
+        if self.is_open:
+            raise StallDetectedError(
+                f"Agent stalled: circuit open after "
+                f"{self._consecutive_failures} consecutive failures; "
+                f"denying before execution until reset()"
+            )
 
     def record_attempt(
         self,

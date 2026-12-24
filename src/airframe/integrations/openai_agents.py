@@ -30,7 +30,7 @@ from airframe.governance import (
     HumanApprovalGate,
     StallDetectedError,
 )
-from airframe.governance.errors import safe_json_dumps
+from airframe.governance.errors import _AllowAllTools, safe_json_dumps
 from airframe.harness import (
     GovernanceDenied,
     Harness,
@@ -53,7 +53,7 @@ _current_ctx: contextvars.ContextVar[Any] = contextvars.ContextVar(
 
 def govern_tools(
     tools: list[Any],
-    allowed_tools: list[str] | None = None,
+    allowed_tools: list[str] | _AllowAllTools | None = None,
     harness: Harness | None = None,
     approval_callback: Callable[[ApprovalRequest], bool | ApprovalDecision] | None = None,
     budget: BudgetTracker | None = None,
@@ -61,7 +61,7 @@ def govern_tools(
     approval_gate: HumanApprovalGate | None = None,
     tracer: AirframeTracer | Literal[False] | None = None,
     trace: bool | AirframeTracer | None = None,
-    audit_policy: AuditPolicy = "fail_closed",
+    audit_policy: AuditPolicy | None = None,
 ) -> list[Any]:
     """Return governed copies of OpenAI Agents SDK function tools.
 
@@ -83,7 +83,7 @@ def govern_tools(
             budget=budget,
             estimated_cost_usd=estimated_cost_usd,
             trace=resolve_adapter_trace(trace, tracer),
-            audit_policy=audit_policy,
+            audit_policy=audit_policy or "fail_closed",
         )
 
     else:

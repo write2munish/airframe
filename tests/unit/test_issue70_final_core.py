@@ -192,7 +192,7 @@ def test_best_effort_single_warning(tmp_path: Any, caplog: Any) -> None:
     assert len(warnings_logged) == 1
 
 
-def test_failed_tool_refunds_reservation() -> None:
+def test_failed_tool_books_estimated_spend() -> None:
     budget = BudgetTracker(max_cost_usd=1.0)
     harness = Harness(
         allowed_tools=["charge"], trace=False, budget=budget,
@@ -205,7 +205,9 @@ def test_failed_tool_refunds_reservation() -> None:
 
     with pytest.raises(GovernanceDenied):
         charge()
-    assert budget.total_cost_usd == 0.0
+    # Executed failure = unknown outcome (charge-then-timeout):
+    # estimated spend books, it does not refund (#70 round 6).
+    assert budget.total_cost_usd == pytest.approx(0.5)
     assert budget.reserved_cost_usd == 0.0
 
 

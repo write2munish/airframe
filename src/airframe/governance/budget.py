@@ -186,6 +186,7 @@ class BudgetTracker:
         max_cost_usd: float | None = None,
         budget: Budget | None = None,
         reservation_ttl_seconds: float | None = 300.0,
+        pin_ttl_seconds: float | None = None,
         tracer: AirframeTracer | None = None,
         on_reservation_expired: Callable[[BudgetReservation], None] | None = None,
         _clock: Callable[[], float] = time.monotonic,
@@ -194,6 +195,10 @@ class BudgetTracker:
         this window expire and release back to the budget (lazy sweep on the
         next reserve/check; no background thread). ``None`` disables expiry.
         A hung call or dead process therefore cannot lock budget forever.
+
+        ``pin_ttl_seconds``: bounded execution deadline for a pinned
+        (in-flight) hold; see ``pin()``. ``None`` (default) derives
+        it as 10x ``reservation_ttl_seconds``.
 
         Caps come from ``budget`` XOR the scalar ``max_tokens`` /
         ``max_cost_usd`` arguments: passing both used to silently drop
@@ -239,6 +244,11 @@ class BudgetTracker:
             else _validate_ttl(
                 reservation_ttl_seconds, "reservation_ttl_seconds"
             )
+        )
+        self.pin_ttl_seconds = (
+            None
+            if pin_ttl_seconds is None
+            else _validate_ttl(pin_ttl_seconds, "pin_ttl_seconds")
         )
         if on_reservation_expired is not None and not callable(
             on_reservation_expired
@@ -530,15 +540,30 @@ class BudgetTracker:
         finally:
             self._emit_expired(expired)
 
-    def pin(self, reservation: BudgetReservation | None) -> bool:
-        """Stop a hold expiring while its call is executing (#70).
+    def pin(
+        self,
+        reservation: BudgetReservation | None,
+        *,
+        ttl_seconds: float | None = None,
+    ) -> bool:
+        """Extend a hold's expiry while its call is executing (#70).
 
         TTL expiry reclaims holds from hung/abandoned calls, but a
         call known to be in flight must keep its budget: expiring
         mid-run freed the hold, another call reserved against it,
-        and the pair overspent the ceiling. Pinning clears the
-        expiry until reconcile/refund settles the hold. Returns
-        False if the hold is no longer active.
+        and the pair overspent the ceiling. Pinning therefore moves
+        the expiry to a bounded execution deadline — it must not
+        clear it: a hung sync worker (whose thread cannot be
+        killed) otherwise locks its budget permanently, defeating
+        TTL reclaim (#70 round 6). The deadline is ``ttl_seconds``
+        if given, else the tracker's ``pin_ttl_seconds``, else
+        10x ``reservation_ttl_seconds``; only when both TTLs are
+        ``None`` (expiry explicitly disabled) is the hold unbounded.
+        Past the deadline the lazy sweep reclaims the hold and
+        emits the expiry event; a worker that later finishes still
+        settles (late reconcile commits actuals, late refund is a
+        no-op), so the overspend window is bounded by the deadline,
+        not permanent. Returns False if the hold is not active.
         """
         if reservation is None:
             return False
@@ -547,6 +572,16 @@ class BudgetTracker:
                 "reservation must be a BudgetReservation or None, "
                 f"got {type(reservation).__name__}"
             )
+        if ttl_seconds is not None:
+            deadline_ttl: float | None = _validate_ttl(
+                ttl_seconds, "ttl_seconds"
+            )
+        elif self.pin_ttl_seconds is not None:
+            deadline_ttl = self.pin_ttl_seconds
+        elif self.reservation_ttl_seconds is not None:
+            deadline_ttl = 10.0 * self.reservation_ttl_seconds
+        else:
+            deadline_ttl = None
         with self._lock:
             active = self._active_reservations.get(
                 reservation.reservation_id
@@ -554,7 +589,12 @@ class BudgetTracker:
             if active is None:
                 return False
             self._active_reservations[reservation.reservation_id] = replace(
-                active, expires_at=None
+                active,
+                expires_at=(
+                    None
+                    if deadline_ttl is None
+                    else self._clock() + deadline_ttl
+                ),
             )
             return True
 
@@ -770,76 +810,206 @@ class BudgetTracker:
             self._emit_expired(expired)
 
 class StallDetector:
-    """Detects repetitive tool-call loops and consecutive failure traps.
+    """Per-tool circuit breaker for repetitive executed failures.
 
-    Trips on ``stall_threshold`` consecutive failures — same
-    signature, alternating tools, or varying arguments alike: an
-    agent failing every call is stalled however it shuffles the
-    calls. A success resets the streak. Once tripped the breaker
-    is OPEN: further calls are denied before execution (raising
-    only after each executed failure never stopped the loop,
-    #70) until ``reset()`` is called by the operator.
+    Scope is per tool (#70 round 6): one tool's failure streak
+    opens only that tool's breaker. A single global breaker let
+    junk calls (e.g. three non-allowlisted names from a
+    prompt-injected agent) lock out every healthy tool on a shared
+    harness, and policy denials counted toward the streak while
+    validation errors did not. ToolRunner therefore records only
+    *executed* outcomes here — allowlist / tool-not-found /
+    validation / approval / budget denials never count — and a
+    success resets only its own tool's streak.
+
+    Once a tool trips (``stall_threshold`` consecutive executed
+    failures, varying arguments included), its calls deny before
+    execution for ``cooldown_seconds``. After the cooldown the
+    breaker is half-open: one trial call is admitted (concurrent
+    calls still deny); a trial success closes the breaker, a
+    trial failure reopens it for another cooldown. ``reset()``
+    (optionally per tool) is the operator override. With
+    ``cooldown_seconds=0`` the breaker is half-open immediately,
+    so each next call is the trial.
     """
 
-    def __init__(self, stall_threshold: int = 3) -> None:
+    _MAX_TRACKED_TOOLS = 1024
+
+    def __init__(
+        self,
+        stall_threshold: int = 3,
+        cooldown_seconds: float = 60.0,
+        _clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         if (
             isinstance(stall_threshold, bool)
             or not isinstance(stall_threshold, numbers.Integral)
             or stall_threshold < 1
         ):
             raise ValueError("stall_threshold must be an integer >= 1")
+        if (
+            isinstance(cooldown_seconds, bool)
+            or not isinstance(cooldown_seconds, (numbers.Real, Decimal))
+            or not _finite(cooldown_seconds)
+            or cooldown_seconds < 0
+        ):
+            raise ValueError(
+                "cooldown_seconds must be a finite number >= 0"
+            )
+        if not callable(_clock):
+            raise ValueError("_clock must be callable")
         self.stall_threshold: int = int(stall_threshold)
-        self._last_signature: str | None = None
-        self._consecutive_failures: int = 0
-        self._same_signature_failures: int = 0
+        self.cooldown_seconds: float = float(cooldown_seconds)
+        self._clock: Callable[[], float] = _clock
+        self._lock: threading.Lock = threading.Lock()
+        # tool -> [consecutive_failures, open_until, trial_until,
+        #          last_signature, same_signature_failures]
+        # trial_until bounds the half-open claim: a trial that is
+        # cancelled or denied downstream and never records an
+        # outcome cannot wedge the breaker half-open forever.
+        self._tools: dict[str, list[Any]] = {}
+
+    @staticmethod
+    def _tool_key(
+        action_signature: str, tool_name: str | None
+    ) -> str:
+        if tool_name:
+            return tool_name
+        # Direct-API signatures are conventionally "tool:detail";
+        # scope by the prefix so alternating tools do not share a
+        # streak. A bare signature is its own scope.
+        return action_signature.split(":", 1)[0].strip() or action_signature
+
+    def _state_locked(self, tool: str) -> list[Any]:
+        state = self._tools.get(tool)
+        if state is None:
+            if len(self._tools) >= self._MAX_TRACKED_TOOLS:
+                # Bound memory against invented tool names: evict
+                # the oldest closed breaker; open ones stay.
+                now = self._clock()
+                for key, value in list(self._tools.items()):
+                    if value[1] is None or value[1] <= now:
+                        del self._tools[key]
+                        break
+            state = [0, None, None, None, 0]
+            self._tools[tool] = state
+        return state
+
+    def _is_open_locked(self, state: list[Any]) -> bool:
+        return (
+            state[0] >= self.stall_threshold
+            and state[1] is not None
+            and self._clock() < state[1]
+        )
 
     @property
     def is_open(self) -> bool:
-        """True once tripped: calls deny pre-execution until reset."""
-        return self._consecutive_failures >= self.stall_threshold
-
-    def reset(self) -> None:
-        """Close the breaker (operator intervention / new task)."""
-        self._consecutive_failures = 0
-        self._same_signature_failures = 0
-        self._last_signature = None
-
-    def check(self) -> None:
-        """Raise StallDetectedError if the breaker is open."""
-        if self.is_open:
-            raise StallDetectedError(
-                f"Agent stalled: circuit open after "
-                f"{self._consecutive_failures} consecutive failures; "
-                f"denying before execution until reset()"
+        """True if any tool's breaker is open (in cooldown)."""
+        with self._lock:
+            return any(
+                self._is_open_locked(s) for s in self._tools.values()
             )
+
+    def is_open_for(self, tool_name: str) -> bool:
+        """True if ``tool_name``'s breaker denies right now.
+
+        Pure query (no trial claimed): ``Harness.check`` uses it so
+        the dry run agrees with ``call`` without consuming the
+        half-open trial.
+        """
+        with self._lock:
+            state = self._tools.get(tool_name)
+            if state is None or state[0] < self.stall_threshold:
+                return False
+            if self._is_open_locked(state):
+                return True
+            # Cooldown elapsed: half-open. Denies only while the
+            # single trial call is already in flight (bounded).
+            return state[2] is not None and self._clock() < state[2]
+
+    def reset(self, tool_name: str | None = None) -> None:
+        """Close breaker(s): one tool, or all (operator override)."""
+        with self._lock:
+            if tool_name is None:
+                self._tools.clear()
+            else:
+                self._tools.pop(tool_name, None)
+
+    def check(
+        self, tool_name: str | None = None, *, claim_trial: bool = False
+    ) -> None:
+        """Raise StallDetectedError if the breaker denies this call.
+
+        With ``tool_name``, only that tool's breaker is consulted.
+        ``claim_trial=True`` (the execution path) claims the single
+        half-open trial after cooldown; concurrent calls deny until
+        the trial's outcome is recorded.
+        """
+        with self._lock:
+            if tool_name is None:
+                for tool, state in self._tools.items():
+                    if self._is_open_locked(state):
+                        raise StallDetectedError(
+                            f"Agent stalled: circuit open for tool "
+                            f"'{tool}' after {state[0]} consecutive "
+                            f"failures; denying before execution "
+                            f"until cooldown elapses or reset()"
+                        )
+                return
+            tool_state = self._tools.get(tool_name)
+            if tool_state is None or tool_state[0] < self.stall_threshold:
+                return
+            if self._is_open_locked(tool_state) or (
+                tool_state[2] is not None
+                and self._clock() < tool_state[2]
+            ):
+                raise StallDetectedError(
+                    f"Agent stalled: circuit open for tool "
+                    f"'{tool_name}' after {tool_state[0]} consecutive "
+                    f"failures; denying before execution until "
+                    f"cooldown elapses or reset()"
+                )
+            if claim_trial and self.cooldown_seconds > 0:
+                tool_state[2] = self._clock() + self.cooldown_seconds
 
     def record_attempt(
         self,
         action_signature: str,
         success: bool,
         error_message: str | None = None,
+        *,
+        tool_name: str | None = None,
     ) -> None:
-        """Record an attempted action and trip circuit breaker if repeating failures occur."""
+        """Record an executed outcome; trip/reopen on failure streak.
+
+        Raises StallDetectedError when this failure trips the
+        tool's breaker (or fails its half-open trial), so adapters
+        render the executed failure as a stall, not a plain error.
+        """
         normalized_sig = action_signature.strip()
-
-        if success:
-            self._consecutive_failures = 0
-            self._same_signature_failures = 0
-            self._last_signature = None
-            return
-
-        if self._last_signature == normalized_sig:
-            self._same_signature_failures += 1
-        else:
-            self._last_signature = normalized_sig
-            self._same_signature_failures = 1
-        self._consecutive_failures += 1
-
-        if self._consecutive_failures >= self.stall_threshold:
-            raise StallDetectedError(
-                f"Agent stalled: {self._consecutive_failures} consecutive "
-                f"failures without progress (last action "
-                f"'{normalized_sig}', same-signature streak "
-                f"{self._same_signature_failures}).\n"
-                f"Last error: {error_message or 'Unknown'}"
-            )
+        tool = self._tool_key(normalized_sig, tool_name)
+        with self._lock:
+            state = self._state_locked(tool)
+            state[2] = None  # trial, if any, has an outcome now
+            if success:
+                state[0] = 0
+                state[1] = None
+                state[3] = None
+                state[4] = 0
+                return
+            if state[3] == normalized_sig:
+                state[4] += 1
+            else:
+                state[3] = normalized_sig
+                state[4] = 1
+            state[0] += 1
+            if state[0] >= self.stall_threshold:
+                state[1] = self._clock() + self.cooldown_seconds
+                failures, same = state[0], state[4]
+                raise StallDetectedError(
+                    f"Agent stalled: {failures} consecutive failures "
+                    f"of tool '{tool}' without progress (last action "
+                    f"'{normalized_sig}', same-signature streak "
+                    f"{same}).\n"
+                    f"Last error: {error_message or 'Unknown'}"
+                )

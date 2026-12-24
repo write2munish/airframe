@@ -22,18 +22,61 @@ All notable changes to Airframe are documented here. The format follows
   `trace=`; their `tracer=` is now a deprecated alias.
 
 ### Changed
-- Breaking validations (#70): bare-string policy collections
-  (`Delegation(tools="refund_*")`, `allowed_tools="..."`,
-  `sensitive_patterns="..."`, single-rule `rules=`) raise
-  `ValueError`; `Budget` rejects unknown/typo'd fields and
-  strict cap types; rule thresholds, delegation ceilings and
-  timestamps are type-validated at construction (bool/str/
-  non-finite raise); predicate-less `ApprovalRule` matches its
-  tool; `sensitive_patterns=[]` disables defaults; adapter
-  `audit_policy` defaults to `None` (harness policy wins, bogus
-  values raise even beside `harness=`); wrapping an
-  already-governed callable returns it (same harness) or raises
-  (another harness); minor-unit amounts compare raw (above).
+- Breaking validations and semantics (#70, all rounds; config
+  that used to fail open or silently no-op now raises, warns, or
+  fails closed):
+  - Bare-string policy collections raise `ValueError`
+    (`Delegation(tools="refund_*")`, `allowed_tools="..."`,
+    `sensitive_patterns="..."`, single-rule `rules=`,
+    `KeywordSensor` keywords, registry name collections);
+    tuple/set allowlists normalise instead of reading as
+    no-allowlist.
+  - `Budget` rejects unknown/typo'd fields and strict cap types;
+    `BudgetTracker` rejects `budget=` plus scalar caps together,
+    bool/str/huge/non-finite caps, estimates, usage and TTLs.
+  - Rule thresholds, delegation ceilings, auth thresholds,
+    timestamps (incl. ISO strings, non-finite expiry) and
+    identity fields are type-validated at construction;
+    predicate-less `ApprovalRule` matches its tool;
+    `sensitive_patterns=[]` disables defaults; invalid regex /
+    non-`ApprovalRule` entries raise at gate construction.
+  - Adapter `audit_policy` defaults to `None` (harness policy
+    wins; bogus values raise even beside `harness=`, including
+    falsy `""`); assigning `harness.audit_policy` /
+    `runner.audit_policy` validates and propagates;
+    `runner.allowed_tools` returns a copy (mutating it does not
+    widen policy; assignment is validated).
+  - Wrapping an already-governed callable returns it (same
+    harness) or raises (another harness); `wrap(original)` twice
+    returns the same governed callable.
+  - Minor-unit amounts compare raw; amount-name detection is
+    broader (nested/camelCase/minor-unit/`subtotal`/
+    `currency_amount` etc. bind; metadata suffixes do not), so
+    some calls now require approval / hit ceilings that did not.
+  - Executed failures book the estimated spend (unknown outcome)
+    instead of refunding; only never-executed calls refund.
+    Pinned budget holds expire at a bounded execution deadline
+    (`pin_ttl_seconds`, default 10x reservation TTL) instead of
+    never.
+  - `StallDetector` is per-tool with cooldown/half-open trial
+    (ADR 0003): policy denials never count, alternating tools no
+    longer share a streak, `reset(tool_name)` scopes the reset.
+  - MCP `ALLOW_ALL_TOOLS` registration cap
+    (`max_registered_tools=256`): invented names past the cap
+    deny; invalid tool names deny without registering.
+  - `GovernanceDenied` is a `GovernanceError`; adapters render
+    `EXECUTED ...` (not `DENIED`) for executed failures and MCP
+    executed-but-unaudited success is `isError: False`;
+    `check()`/`call()` denial kinds agree (allowlist first,
+    stall parity).
+  - Registry `load_from_file` refuses silent overwrite
+    (`overwrite=True` to replace); sensors fail closed on
+    non-text/bad-typed candidates; judge prompt format is
+    JSON-framed untrusted data; trace files are `0600`.
+  - Python >=3.11 (was >=3.10, untested): classifiers and README
+    aligned to 3.11/3.12; `Typing :: Typed` added (`py.typed`
+    shipped). CI still runs 3.11 only — 3.12/3.13 matrix remains
+    open in #65 (workflow-file edit).
 
 ### Fixed
 - Reviewer final round (#70), bug fixes only: cancellation /
@@ -62,8 +105,6 @@ All notable changes to Airframe are documented here. The format follows
   redaction also catches derived renderings (case, grouping,
   decimals, masked last-4, short PINs); `best_effort` warns once;
   `check()` and `call()` agree on denial kind (allowlist first).
-  Known residual: a failed tool refunds its reservation even if
-  it spent before failing (charge-then-timeout) — see API docs.
 - Release blockers (#70): list-of-models amounts after the first
   were hidden by id() reuse in the argument scan (fail-open);
   `unit_price` / `price_per_unit` / `amount_at_risk` bypassed
@@ -73,7 +114,8 @@ All notable changes to Airframe are documented here. The format follows
   cancelling a sync tool refunded budget while its worker thread
   still executed (settlement now waits for the worker outcome,
   daemon threads, hold pinned during execution); an open stall
-  breaker now denies before execution until `reset()`.
+  breaker denies before execution (per-tool with cooldown —
+  see round 6 below).
 - Reviewer round 3 findings (#70): execution errors and stalls
   after a tool ran render `EXECUTED ...` in every adapter (never a
   plain `DENIED` inviting a blind retry; `GovernanceDenied.executed`,
@@ -99,8 +141,8 @@ All notable changes to Airframe are documented here. The format follows
   substrings/patterns also check unicode-unescaped, JSON-decoded
   and NFKC-normalised text (`\u0044ROP TABLE` no longer bypasses);
   `SchemaSensor` model instances get bounds + revalidation.
-  `StallDetector` trips on consecutive failures with alternating
-  tools / varying arguments. `Budget` rejects typo'd fields
+  `StallDetector` trips on consecutive executed failures
+  (per-tool scope since round 6). `Budget` rejects typo'd fields
   instead of silently dropping the cap. Async `__call__` tools and
   sync tools returning coroutines actually execute; `wrap()`
   governs `*args`/`**kwargs`. `trace_id` cannot escape `trace_dir`;
@@ -120,6 +162,29 @@ All notable changes to Airframe are documented here. The format follows
   tool/argument warns at construction/registration; nested-model
   and minor-unit (`amount_cents`) amounts bind rules, delegation
   ceilings and step-up thresholds (minor units compare raw).
+
+- Reviewer round 6 (#70), bounded escapes for hold-harder fixes:
+  pinned budget holds get a bounded execution deadline
+  (`pin_ttl_seconds`, default 10x reservation TTL) so a hung sync
+  worker cannot lock budget permanently — sweep reclaims, late
+  settlement still books actuals. `StallDetector` is per-tool
+  with `cooldown_seconds` half-open trial (ADR 0003); policy
+  denials (allowlist/validation/approval/budget) never count, so
+  junk names cannot lock out healthy tools; `harness.check()`
+  respects the open breaker. MCP `ALLOW_ALL_TOOLS` registration
+  cap (`max_registered_tools=256`, shared per harness) plus
+  tool-name validation. Amount names `amount_in_minor_units`,
+  `currency_amount`, `rate_amount`, `payment_method_amount`,
+  `subtotal`, `withdrawal_sum` bind step-up/ceilings (metadata
+  veto is suffix-only). Executed failures book the estimated
+  spend instead of refunding (unknown outcome).
+  `wrap(original)` twice is idempotent. `audit_policy`
+  assignment validates/propagates; `runner.allowed_tools` is a
+  copy. Lone-surrogate payloads are guard violations, not raw
+  `UnicodeEncodeError`. Argument scan depth 32 -> 100 so deep
+  benign payloads do not force approval. ADR 0002 amended
+  (hold lifecycle, pin/TTL, cancellation, unknown-outcome
+  settlement); ADR 0003 added (breaker scoping).
 
 ### Documentation
 - PII redaction documented as best-effort in README and API docs

@@ -2,7 +2,7 @@
 
 > **The governance harness for AI agents: executable guards, atomic budget gating, approval gates and audit traces — outside the prompt, where the model cannot negotiate them away.**
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![CI](https://github.com/write2munish/airframe/actions/workflows/ci.yml/badge.svg)](https://github.com/write2munish/airframe/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/airframe-harness.svg)](https://pypi.org/project/airframe-harness/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -45,14 +45,14 @@ model can talk its way past is not a limit.
 | :--- | :--- |
 | Agent calls a tool it was never granted | **Tool allowlist** — non-allowlisted calls denied before execution |
 | Agent does something destructive | **Human-approval gate** — destructive tools pause for a person, snake_case names included |
-| Agent burns budget in a retry loop | **Atomic budget gating** — reserve before the call, reconcile after, refund on failure ([ADR 0002](docs/adr/0002-budget-concurrency-model.md)) |
+| Agent burns budget in a retry loop | **Atomic budget gating** — reserve before the call, reconcile after; executed failures book the estimate (unknown outcome), denials refund ([ADR 0002](docs/adr/0002-budget-concurrency-model.md)) |
 | Agent output violates the contract | **Executable guards + sensors** — deterministic, semantic and LLM-judge tiers with fast-fail |
 | PII leaks into prompts, logs or traces | **Presidio PII sensor** — redacts before use, audits entity types only (`airframe-harness[pii]`) |
 | Nobody can reconstruct what happened | **Audit traces** — every turn, tool call and denial in a trace tree |
 
 ## 🚀 Use it
 
-Python 3.10+. One harness: allowlist, approval, budget, audit trace.
+Python 3.11+. One harness: allowlist, approval, budget, audit trace.
 
 ```python
 from airframe import ApprovalRule, BudgetTracker, Harness, HumanApprovalGate
@@ -165,6 +165,7 @@ airframe report      # denials by kind/tool/reason (--json for CI)
 
 - **[API reference](docs/API.md)** — tools, budget, sensors, PII, guards, LangGraph, telemetry
 - **[ADR 0002](docs/adr/0002-budget-concurrency-model.md)** — budget gate concurrency model
+- **[ADR 0003](docs/adr/0003-stall-breaker-scoping.md)** — stall breaker scoping
 
 ## How Airframe compares
 

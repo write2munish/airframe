@@ -100,8 +100,11 @@ NamedTuples, not just top-level arguments:
 `payment={"amount": 9000}` binds rules, delegation ceilings and
 step-up thresholds, as do amount-like names (`refund_amount`,
 `grand_total`, `totalAmount`, `priceCents`, `transfer_value`,
-`payout`, `fee`, `amt`, currency-suffixed `refund_inr`).
-Metadata names are not amounts (`price_id`, `total_count`).
+`payout`, `fee`, `amt`, `subtotal`, `withdrawal_sum`,
+`amount_in_minor_units`, `currency_amount`, `rate_amount`,
+`payment_method_amount`, currency-suffixed `refund_inr`).
+Metadata names ending in a descriptor token are not amounts
+(`price_id`, `total_count`, `amount_type`, `amount_currency`).
 Minor units compare raw, auto-detected or explicitly named -
 set thresholds/ceilings in the units the tool actually sends
 (`ApprovalRule(..., "amount_cents", gt=500_000)` for 5,000.00).
@@ -109,9 +112,9 @@ Normalising minor units silently made cents-denominated
 thresholds 100x laxer, so it was reverted: `amount=5` beside
 `amount_cents=900` binds as 900 and may over-trigger approval,
 which fails closed.
-A payload nested too deep / too large to inspect fully fails
-closed (approval required; delegation ceilings deny) instead of
-treating a hidden amount as absent. `ApprovalRule` arguments may
+A payload nested deeper than 100 levels / too large to inspect
+fully fails closed (approval required; delegation ceilings deny)
+instead of treating a hidden amount as absent. `ApprovalRule` arguments may
 also be dotted paths (`"payment.amount"`). A rule naming a tool
 outside `allowed_tools`, a near-miss tool name under
 `ALLOW_ALL_TOOLS`, or an argument the registered tool does not
@@ -151,14 +154,17 @@ budget = BudgetTracker(max_cost_usd=1.00)      # and/or max_tokens=...
 reservation = budget.reserve(estimated_cost_usd=0.40, label="model call")
 # ... make the call ...
 budget.reconcile(reservation, input_tokens=1200, output_tokens=300, cost_usd=0.30)
-budget.refund(reservation)                     # failed call: budget restored
+budget.refund(reservation)                     # unspent hold: budget restored
 ```
 
-A tool that ran and raised refunds its reservation. Known
-residual: a charge-then-timeout tool may have spent real money
-before failing, and the refund then understates spend — if your
-tools report actual spend on failure, reconcile it via
-`BudgetTracker.record_usage` in the tool wrapper. `record_usage` respects active reservations, and a
+Settlement follows outcome knowledge, not success: a call that
+never executed (denial, approval rejection) refunds; a tool that
+ran and raised books the estimated spend — its outcome is unknown
+(charge-then-timeout may have spent real money), and refunding
+would understate spend and fund a blind retry. The same applies
+to cancellation mid-execution and to a sync worker still running
+after cancellation: its hold is kept and settled when the worker
+outcome is known. `record_usage` respects active reservations, and a
 final commit that crosses the ceiling after execution commits the
 spend and logs the breach without discarding the result.
 
@@ -180,11 +186,37 @@ Because approval can outlive the TTL, `Harness` re-validates the hold
 immediately before execution via `budget.renew(reservation)`: an active
 hold is extended, an expired hold is re-reserved, and if the freed
 budget has been taken the call is denied before its side effect rather
-than failing at reconcile after execution.
+than failing at reconcile after execution. Immediately before
+execution the hold is pinned (`budget.pin(reservation)`):
+pinning extends expiry to a bounded execution deadline —
+`pin_ttl_seconds` if configured, else 10x
+`reservation_ttl_seconds` — so a hung sync worker (its thread
+cannot be killed) cannot lock budget permanently; past the
+deadline the sweep reclaims the hold, and a worker that later
+finishes still settles (late reconcile commits actuals). Only
+with expiry explicitly disabled (`reservation_ttl_seconds=None`
+and no `pin_ttl_seconds`) is a pinned hold unbounded.
 `budget.sweep_expired()` forces a sweep and returns what it released.
 See
 [ADR 0002](adr/0002-budget-concurrency-model.md) and
 [`examples/budget_and_traces.py`](../examples/budget_and_traces.py).
+
+## Stall breaker: per-tool, cooldown, half-open
+
+`StallDetector(stall_threshold=3, cooldown_seconds=60)` passed to
+`Harness(..., stall_detector=...)` or `ToolRunner` is a per-tool
+circuit breaker over *executed* failures: `stall_threshold`
+consecutive executed failures of one tool (varying arguments
+included) open that tool's breaker; other tools are unaffected,
+and policy denials (allowlist, validation, approval, budget)
+never count toward the streak — junk non-allowlisted calls cannot
+lock out healthy tools. While open, the tool denies before
+execution (`StallDetectedError`, `DenialReason.STALL_DETECTED`;
+`harness.check()` agrees). After `cooldown_seconds` the breaker
+is half-open: one trial call is admitted, success closes the
+breaker, failure reopens it for another cooldown.
+`detector.reset()` / `reset(tool_name)` is the operator override.
+See [ADR 0003](adr/0003-stall-breaker-scoping.md).
 
 ## Sensors: verify output in tiers
 
@@ -295,6 +327,9 @@ commit. `audit_policy="fail_closed"` (default, on `Harness`,
 cannot be written — checked before execution, and mid-run write
 failures surface the same way; `audit_policy="best_effort"` logs a
 warning and executes anyway, accepting a missing audit record.
+Assigning `harness.audit_policy` / `runner.audit_policy` is
+validated and propagated between the two; bogus values raise
+`ValueError` everywhere, including beside `harness=` in adapters.
 Trace files are created `0600` (directory `0700`) since spans can
 name approvers; agent-controlled strings in spans are truncated
 to bounded lengths. `load_trace` skips truncated/malformed lines
@@ -331,6 +366,10 @@ register callables in a `ToolRegistry`, execute through a
 `ToolExecutionResult` denials carry the same `reason_code`
 vocabulary as `GovernanceDenied`; human rejection raises
 `ApprovalRejectedError` with `reason_code`/`tool`/`arguments`.
+`runner.allowed_tools` returns a copy — mutating it does not
+widen the live allowlist; assign a new list (validated) to change
+policy. `harness.wrap(fn)` is idempotent for the same original
+and name, returning the already-governed callable.
 
 ## CLI
 
@@ -375,5 +414,14 @@ session = govern_mcp_session(client_session, allowed_tools=["get_balance"],
 result = await session.call_tool("refund_payment", {...})
 # denied: {"isError": True, "content": [...]} — never reaches the server
 ```
+
+Under `allowed_tools=ALLOW_ALL_TOOLS`, names are registered as
+they are first called, bounded by a registration cap
+(`max_registered_tools=256`, shared across sessions on one
+harness): invented names past the cap deny without registering
+or forwarding, so name spam cannot grow the registry without
+bound. Explicit allowlists are operator-sized and uncapped —
+prefer one for large servers. Invalid tool names (empty,
+overlong, control characters) deny without registering.
 
 Example: [`examples/mcp_governance.py`](../examples/mcp_governance.py).

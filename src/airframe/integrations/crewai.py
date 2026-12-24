@@ -78,7 +78,10 @@ def govern_tools(
             budget=budget,
             estimated_cost_usd=estimated_cost_usd,
             trace=resolve_adapter_trace(trace, tracer),
-            audit_policy=audit_policy or "fail_closed",
+            audit_policy=(
+                audit_policy if audit_policy is not None
+                else "fail_closed"
+            ),
         )
     else:
         warn_ignored_adapter_kwargs(

@@ -238,13 +238,18 @@ def _optional_str(value: Any, field: str) -> str | None:
 
 # Amount argument names auto-detected for delegation ceilings / step-up.
 _AMOUNT_TOKENS = frozenset({
-    "amount", "total", "price", "cost", "value", "fee", "fees", "amt",
+    "amount", "total", "subtotal", "subtotals", "sum", "price",
+    "cost", "value", "fee", "fees", "amt",
     "payout", "payouts", "principal", "charge", "charges",
-    "cents", "paise", "pence",
+    "cents", "paise", "pence", "minor", "withdrawal", "withdrawals",
 })
-# A name carrying one of these is metadata about money, not money:
-# ``price_id`` / ``total_count`` / ``amount_type`` must not bind a
-# ceiling (and an id string must not read as an unverifiable amount).
+# A name ENDING in one of these is metadata about money, not
+# money: ``price_id`` / ``total_count`` / ``amount_type`` /
+# ``amount_currency`` must not bind a ceiling (and an id string
+# must not read as an unverifiable amount). Suffix-only (#70
+# round 6): a veto token anywhere let ``currency_amount``,
+# ``rate_amount`` and ``payment_method_amount`` bypass ceilings
+# and step-up entirely.
 _NON_AMOUNT_TOKENS = frozenset({
     "id", "ids", "identifier", "type", "kind", "count", "qty",
     "quantity", "rate", "ratio", "percent", "percentage", "code",
@@ -276,9 +281,18 @@ def _is_amount_key(name: str) -> bool:
     that are metadata about money (``price_id``, ``total_count``)
     are not amounts."""
     tokens = _name_tokens(name)
-    if not tokens or any(t in _NON_AMOUNT_TOKENS for t in tokens):
+    if not tokens:
         return False
-    if tokens[-1] in _NON_AMOUNT_SUFFIX_TOKENS and "per" not in tokens:
+    if len(tokens) >= 2 and tokens[-1] in _NON_AMOUNT_TOKENS:
+        return False
+    if (
+        tokens[-1] in _NON_AMOUNT_SUFFIX_TOKENS
+        and "per" not in tokens
+        and "minor" not in tokens
+    ):
+        # price_unit / amount_at describe money; unit_price,
+        # price_per_unit, amount_at_risk and
+        # amount_in_minor_units ARE money.
         return False
     if any(t in _AMOUNT_TOKENS for t in tokens):
         return True
@@ -301,7 +315,11 @@ class _ArgumentScan:
     truncated: bool = False
 
 
-_MAX_SCAN_DEPTH = 32
+# Depth 100: benign payloads nested past the old 32 cap read as
+# truncated and forced approval / denied ceilings (#70 round 6
+# item 67). The scan is iterative, so depth is cheap; past the
+# cap it still fails closed (truncated), never open.
+_MAX_SCAN_DEPTH = 100
 _MAX_SCAN_NODES = 1_000_000
 
 

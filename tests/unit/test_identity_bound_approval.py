@@ -248,16 +248,12 @@ def test_nonfinite_timestamps_deny():
             "refund_payment", lambda _a: stale,
             tool_name="refund_payment", arguments={"amount_inr": 8000},
         )
-    never_expires = fresh_decision(
-        delegation=Delegation(
+    # Non-finite delegation expiry is a construction error now:
+    # use expires_at=None for a standing delegation.
+    with pytest.raises(ValueError, match="finite"):
+        Delegation(
             tools=("refund_payment",), max_amount=10_000,
             expires_at=float("inf"),
-        )
-    )
-    with pytest.raises(ApprovalRejectedError, match="not a finite timestamp"):
-        gate.request_approval(
-            "refund_payment", lambda _a: never_expires,
-            tool_name="refund_payment", arguments={"amount_inr": 8000},
         )
 
 

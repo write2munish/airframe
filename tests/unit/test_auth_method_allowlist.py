@@ -277,6 +277,6 @@ def test_non_string_auth_method_denies_instead_of_crashing():
             authenticated_at=NOW - 20,
         )
     )
-    with pytest.raises(GovernanceDenied, match="no auth_method"):
+    with pytest.raises(GovernanceDenied, match="approval_callback raised"):
         refund("a", 20_000)
     assert calls == []

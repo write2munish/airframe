@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import fnmatch
+import inspect
 import math
 import numbers
 import re
 import time
-from dataclasses import dataclass, replace
+from asyncio import CancelledError
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Iterable
@@ -111,69 +114,302 @@ def _normalise_auth_methods(
     return tuple(sorted(normalised))
 
 
+def _strict_number(
+    value: Any,
+    field: str,
+    *,
+    minimum: float | None = None,
+    exclusive_minimum: bool = False,
+) -> float:
+    """Validate a *configured* number at construction, normalised to float.
+
+    Strict policy numbers (rule thresholds, delegation ceilings, gate
+    ages/thresholds): int/float/Decimal/Fraction (any numbers.Real)
+    are accepted; bool and strings — even numeric strings — are
+    rejected, as are non-finite values and finite magnitudes too
+    large for float. A ``gt="5000"`` config typo must fail here with
+    ``ValueError``, not as a raw ``TypeError`` (``abs(amount) > "5000"``)
+    at call time (#70). Runtime *amounts* stay lenient via
+    ``_coerce_amount``; configuration does not.
+    """
+    if isinstance(value, bool) or not isinstance(
+        value, (numbers.Real, Decimal)
+    ):
+        raise ValueError(
+            f"{field} must be a number, got {type(value).__name__}"
+        )
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{field} must be finite")
+    else:
+        try:
+            finite = math.isfinite(value)
+        except OverflowError:
+            finite = False  # finite, but unrepresentable as float
+        if not finite:
+            raise ValueError(f"{field} must be finite")
+    if minimum is not None:
+        if exclusive_minimum and not value > minimum:  # type: ignore[operator]
+            raise ValueError(f"{field} must be > {minimum:g}")
+        if not exclusive_minimum and value < minimum:
+            raise ValueError(f"{field} must be >= {minimum:g}")
+    try:
+        return float(value)
+    except OverflowError:
+        raise ValueError(f"{field} is too large") from None
+
+
+def _parse_iso_timestamp(value: str, field: str) -> float:
+    """ISO-8601 string -> epoch seconds. Naive values are UTC."""
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(
+            f"{field} must be a datetime, epoch number, or ISO-8601 "
+            f"string; got an unparseable string"
+        ) from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _validate_timestamp(
+    value: Any, field: str, *, require_finite: bool
+) -> float | None:
+    """Validate/normalise a timestamp to epoch seconds (float).
+
+    Accepts ``datetime`` (naive = UTC), an epoch number
+    (int/float/Decimal/Fraction, never bool), or an ISO-8601 string.
+    Anything else raises ``ValueError`` at construction instead of
+    crashing ``_to_epoch`` at gate time (#70). With
+    ``require_finite`` a non-finite/huge epoch also raises; without
+    it, a non-finite epoch is stored as-is so the gate can deny it
+    with its specific reason code (existing contract for
+    ``authenticated_at``).
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        aware = (
+            value
+            if value.tzinfo is not None
+            else value.replace(tzinfo=timezone.utc)
+        )
+        return aware.timestamp()
+    if isinstance(value, str):
+        return _parse_iso_timestamp(value, field)
+    if isinstance(value, bool) or not isinstance(
+        value, (numbers.Real, Decimal)
+    ):
+        raise ValueError(
+            f"{field} must be a datetime, epoch number, or ISO-8601 "
+            f"string, got {type(value).__name__}"
+        )
+    if isinstance(value, Decimal) and not value.is_finite():
+        epoch = math.nan if value.is_nan() else (
+            math.inf if value > 0 else -math.inf
+        )
+    else:
+        try:
+            epoch = float(value)
+        except OverflowError:
+            epoch = math.inf if value > 0 else -math.inf  # type: ignore[operator]
+    if require_finite and not math.isfinite(epoch):
+        raise ValueError(
+            f"{field} must be a finite timestamp; "
+            "use None for no expiry"
+        )
+    return epoch
+
+
+def _optional_str(value: Any, field: str) -> str | None:
+    """``str | None`` field validation at construction (#70)."""
+    if value is not None and not isinstance(value, str):
+        raise ValueError(
+            f"{field} must be a string or None, "
+            f"got {type(value).__name__}"
+        )
+    return value
+
+
 
 # Amount argument names auto-detected for delegation ceilings / step-up.
-_AMOUNT_ARGUMENTS = (
-    "amount", "amount_inr", "amount_usd", "amount_eur", "amount_cents",
-    "amount_paise", "total_amount", "total", "value", "price", "cost",
-    "cost_usd",
-)
+_AMOUNT_TOKENS = frozenset({
+    "amount", "total", "price", "cost", "value", "fee", "fees", "amt",
+    "payout", "payouts", "principal", "charge", "charges",
+    "cents", "paise", "pence",
+})
+# A name carrying one of these is metadata about money, not money:
+# ``price_id`` / ``total_count`` / ``amount_type`` must not bind a
+# ceiling (and an id string must not read as an unverifiable amount).
+_NON_AMOUNT_TOKENS = frozenset({
+    "id", "ids", "identifier", "type", "kind", "count", "qty",
+    "quantity", "rate", "ratio", "percent", "percentage", "code",
+    "name", "currency", "status", "flag", "enabled", "format",
+    "unit", "units", "method", "mode", "date", "time", "at",
+})
+_CURRENCY_TOKENS = frozenset({
+    "inr", "usd", "eur", "gbp", "jpy", "aud", "cad", "sgd", "aed",
+})
+_MINOR_UNIT_TOKENS = frozenset({"cents", "paise", "pence"})
+
+
+def _name_tokens(name: str) -> list[str]:
+    """snake_case / camelCase / hyphenated name -> lowercase tokens."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)
+    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
+    return [t for t in re.split(r"[^a-z]+", spaced.lower()) if t]
 
 
 def _is_amount_key(name: str) -> bool:
-    """Amount-like argument name (#70): known names, or any name with
-    an amount/total/price/cost token (``refund_amount``,
-    ``amount_cents``, ``grand_total``). Minor-unit names such as
-    ``amount_cents`` compare raw — set thresholds in minor units."""
-    lowered = name.lower()
-    if lowered in _AMOUNT_ARGUMENTS:
+    """Amount-like argument name (#70): any name with an amount token
+    (``refund_amount``, ``grand_total``, ``totalAmount``,
+    ``priceCents``, ``transfer_value``, ``payout``, ``fee``, ``amt``)
+    or a currency suffix (``refund_inr``, ``payment_usd``). Names
+    that are metadata about money (``price_id``, ``total_count``)
+    are not amounts."""
+    tokens = _name_tokens(name)
+    if not tokens or any(t in _NON_AMOUNT_TOKENS for t in tokens):
+        return False
+    if any(t in _AMOUNT_TOKENS for t in tokens):
         return True
-    tokens = re.split(r"[^a-z]+", lowered)
-    return any(t in ("amount", "total", "price", "cost") for t in tokens)
+    return len(tokens) >= 2 and tokens[-1] in _CURRENCY_TOKENS
 
 
-def _iter_named_values(
-    value: Any, _depth: int = 0, _seen: set[int] | None = None
-) -> Iterable[tuple[str, Any]]:
-    """Yield (key, value) for every mapping/model field, recursively.
+def _minor_unit_scale(name: str) -> float:
+    """Auto-detected minor units normalise to major units so
+    ``amount=5`` beside ``amount_cents=900`` binds as 9, not 900.
+    An explicitly named argument (rule / amount_argument) still
+    compares raw — the caller chose its units."""
+    if any(t in _MINOR_UNIT_TOKENS for t in _name_tokens(name)):
+        return 0.01
+    return 1.0
 
-    Nested models and dicts (``payment={"amount": ...}``) must not
-    hide an amount from rules/ceilings (#70). Depth- and cycle-guarded.
+
+@dataclass
+class _ArgumentScan:
+    """One traversal of a call's arguments, shared by every rule /
+    ceiling / step-up check in that evaluation (#70 round 3: the
+    traversal used to repeat per rule, synchronously in async code).
+
+    ``truncated`` means part of the payload could not be inspected
+    (nesting beyond the depth cap, node cap, a model that would not
+    dump): an amount could be hiding there, so amount checks fail
+    closed instead of silently treating it as absent.
     """
-    if _depth > 8:
-        return
-    if _seen is None:
-        _seen = set()
-    if id(value) in _seen:
-        return
-    if isinstance(value, dict):
-        _seen.add(id(value))
-        for key, item in value.items():
-            if isinstance(key, str):
-                yield key, item
-            yield from _iter_named_values(item, _depth + 1, _seen)
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        _seen.add(id(value))
-        for item in value:
-            yield from _iter_named_values(item, _depth + 1, _seen)
-    elif hasattr(value, "model_dump"):
-        _seen.add(id(value))
-        try:
-            dumped = value.model_dump()
-        except Exception:
-            return
-        yield from _iter_named_values(dumped, _depth + 1, _seen)
+
+    by_name: dict[str, list[Any]]
+    truncated: bool = False
+
+
+_MAX_SCAN_DEPTH = 8
+_MAX_SCAN_NODES = 1_000_000
+
+
+def _scan_arguments(arguments: dict[str, Any]) -> _ArgumentScan:
+    """Collect named values for every mapping/model field, recursively.
+
+    Nested dicts, pydantic models, dataclasses and NamedTuples
+    (``payment=Payment(amount=...)``) must not hide an amount from
+    rules/ceilings (#70). Depth-, cycle- and node-guarded; hitting
+    a guard sets ``truncated`` rather than failing open.
+    """
+    by_name: dict[str, list[Any]] = {}
+    truncated = False
+    seen: set[int] = set()
+    nodes = 0
+    stack: list[tuple[Any, int]] = [(arguments, 0)]
+    while stack:
+        value, depth = stack.pop()
+        nodes += 1
+        if nodes > _MAX_SCAN_NODES:
+            truncated = True
+            break
+        if type(value) is dict:
+            if not value:
+                continue
+            if depth > _MAX_SCAN_DEPTH:
+                truncated = True
+                continue
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            for key, item in value.items():
+                if isinstance(key, str):
+                    by_name.setdefault(key, []).append(item)
+                if isinstance(item, (Mapping, list, tuple, set, frozenset)) \
+                        or hasattr(item, "model_dump") \
+                        or (is_dataclass(item)
+                            and not isinstance(item, type)):
+                    stack.append((item, depth + 1))
+            continue
+        named: Iterable[tuple[str, Any]] | None = None
+        children: list[Any] = []
+        if isinstance(value, Mapping):
+            named = [
+                (k, v) for k, v in value.items() if isinstance(k, str)
+            ]
+            children = list(value.values())
+        elif hasattr(value, "_fields") and isinstance(value, tuple):
+            # NamedTuple: fields are named values, not a bare tuple.
+            named = [
+                (f, getattr(value, f))
+                for f in getattr(value, "_fields")
+            ]
+            children = [v for _k, v in named]
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            children = list(value)
+        elif is_dataclass(value) and not isinstance(value, type):
+            try:
+                named = [(f.name, getattr(value, f.name)) for f in fields(value)]
+            except Exception:
+                truncated = True
+                continue
+            children = [v for _k, v in named]
+        elif hasattr(value, "model_dump"):
+            try:
+                dumped = value.model_dump()
+            except Exception:
+                truncated = True
+                continue
+            children = [dumped]
+        else:
+            continue
+        if not children and not named:
+            continue
+        if depth > _MAX_SCAN_DEPTH:
+            truncated = True
+            continue
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if named:
+            for key, item in named:
+                by_name.setdefault(key, []).append(item)
+        for child in reversed(children):
+            # Scalars cannot hide named values; only containers and
+            # model-like objects go on the stack.
+            if isinstance(child, (Mapping, list, tuple, set, frozenset)) \
+                    or hasattr(child, "model_dump") \
+                    or (is_dataclass(child) and not isinstance(child, type)):
+                stack.append((child, depth + 1))
+    return _ArgumentScan(by_name=by_name, truncated=truncated)
 
 
 def _find_argument_values(
-    arguments: dict[str, Any], argument: str
+    arguments: dict[str, Any],
+    argument: str,
+    scan: _ArgumentScan | None = None,
 ) -> list[Any]:
     """All values for ``argument``: dotted path (``payment.amount``)
     resolves exactly; a plain name matches at any nesting depth."""
     if "." in argument:
         current: Any = arguments
         for part in argument.split("."):
-            if isinstance(current, dict) and part in current:
+            if isinstance(current, Mapping) and part in current:
                 current = current[part]
             elif isinstance(current, (list, tuple)) and part.isdigit() \
                     and int(part) < len(current):
@@ -183,21 +419,33 @@ def _find_argument_values(
             else:
                 return []
         return [current]
-    return [v for k, v in _iter_named_values(arguments) if k == argument]
+    if scan is None:
+        scan = _scan_arguments(arguments)
+    return list(scan.by_name.get(argument, ()))
 
 
 def _amount_values(
-    arguments: dict[str, Any], amount_argument: str | None
+    arguments: dict[str, Any],
+    amount_argument: str | None,
+    scan: _ArgumentScan | None = None,
 ) -> list[tuple[str, Any]]:
     """(name, value) amount candidates: the named argument (nested
-    included), or every amount-like field at any depth."""
+    included), or every amount-like field at any depth. Auto-detected
+    bools are not amounts (``fee_waived=True`` must not read as an
+    unverifiable fee); an explicitly named bool still fails closed."""
     if amount_argument:
         return [
             (amount_argument, v)
-            for v in _find_argument_values(arguments, amount_argument)
+            for v in _find_argument_values(arguments, amount_argument, scan)
         ]
+    if scan is None:
+        scan = _scan_arguments(arguments)
     return [
-        (k, v) for k, v in _iter_named_values(arguments) if _is_amount_key(k)
+        (k, v)
+        for k, found in scan.by_name.items()
+        if _is_amount_key(k)
+        for v in found
+        if not isinstance(v, bool)
     ]
 
 
@@ -210,6 +458,16 @@ class ApprovalRule:
     when the rule matches, the approver must have authenticated with
     one of those methods (e.g. ``{"passkey", "hardware_key"}``), so a
     fresh SMS OTP is not enough for a high-value refund.
+
+    ``gt``/``lt`` are strict configured numbers (int/float/Decimal/
+    Fraction, normalised to float; bool/str/non-finite raise
+    ``ValueError`` at construction, #70).
+
+    A rule with no predicate (``gt``/``lt``/``equals`` all ``None``)
+    matches *every* call to its tool — the shape for "this tool
+    always needs approval, with this auth method" via
+    ``allowed_auth_methods``. It never silently matches nothing:
+    fail closed.
     """
 
     tool: str
@@ -226,29 +484,47 @@ class ApprovalRule:
                 raise ValueError(
                     f"ApprovalRule {field_name} must be a non-empty string"
                 )
-        for name, value in (("gt", self.gt), ("lt", self.lt)):
-            if value is not None and (
-                isinstance(value, bool) or _coerce_amount(value) is None
-            ):
-                raise ValueError(f"ApprovalRule {name} must be finite")
+        for name in ("gt", "lt"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(
+                    self, name, _strict_number(value, f"ApprovalRule.{name}")
+                )
         object.__setattr__(
             self,
             "allowed_auth_methods",
             _normalise_auth_methods(self.allowed_auth_methods),
         )
 
-    def matches(self, tool_name: str, arguments: dict[str, Any]) -> bool:
+    def matches(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        _scan: _ArgumentScan | None = None,
+    ) -> bool:
         if tool_name != self.tool:
             return False
+        if self.gt is None and self.lt is None and self.equals is None:
+            # Predicate-less rule: always require approval for this
+            # tool (e.g. an allowed_auth_methods-only rule). Matching
+            # nothing would silently disable the policy; fail closed.
+            return True
         # Plain names match at any nesting depth and dotted paths
         # (``payment.amount``) resolve exactly, so a nested model
         # cannot hide the amount from the rule (#70). Any matching
         # value crossing the threshold triggers approval.
-        values = _find_argument_values(arguments, self.argument)
+        if _scan is None and "." not in self.argument:
+            _scan = _scan_arguments(arguments)
+        values = _find_argument_values(arguments, self.argument, _scan)
         if not values:
-            return False
+            # Absent — unless part of the payload could not be
+            # inspected (too deep / too large), where the argument
+            # could be hiding: require approval, fail closed.
+            return bool(_scan is not None and _scan.truncated)
         if self.equals is not None:
-            return any(bool(value == self.equals) for value in values)
+            return any(bool(value == self.equals) for value in values) or bool(
+                _scan is not None and _scan.truncated
+            )
         for value in values:
             if _is_nonfinite_number(value):
                 # NaN compares False against every threshold, so without
@@ -277,22 +553,27 @@ class ApprovalRule:
                 return True
             if self.lt is not None and coerced < self.lt:
                 return True
-        return False
+        # Visible values are under the threshold, but an
+        # uninspectable part of the payload could hold a larger one.
+        return bool(_scan is not None and _scan.truncated)
 
-def _to_epoch(value: datetime | float | int | None) -> float | None:
-    """Normalise a timestamp to epoch seconds. Naive datetimes are UTC."""
+def _to_epoch(value: Any) -> float | None:
+    """Normalise a timestamp to epoch seconds. Naive datetimes are UTC.
+
+    Construction validates timestamps, so this only sees odd values
+    from a forged/bypassed object; it must still never raw-crash the
+    gate (#70). An unparseable value (incl. a non-ISO string) returns
+    NaN, which every freshness/expiry finite-check denies — never
+    ``None``, which would read as "no expiry / not provided".
+    """
     if value is None:
         return None
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.timestamp()
     try:
-        return float(value)
-    except OverflowError:
-        # Huge finite epoch: inf, so freshness/expiry checks deny it
-        # instead of crashing the gate (#70).
-        return math.inf if value > 0 else -math.inf
+        return _validate_timestamp(
+            value, "timestamp", require_finite=False
+        )
+    except (ValueError, OverflowError, OSError):
+        return math.nan
 
 
 def _iso(epoch: float | None) -> str | None:
@@ -315,12 +596,19 @@ class Delegation:
     cannot be verified — including a non-finite amount — is denied,
     fail closed.
     ``expires_at=None`` is a standing delegation.
+
+    All fields are validated at construction (#70): ``max_amount``
+    is a strict finite number >= 0 (Decimal/Fraction accepted and
+    normalised to float; bool/str rejected), ``expires_at`` is a
+    datetime / finite epoch / ISO-8601 string normalised to epoch
+    seconds, and ``granted_by``/``amount_argument`` are strings.
     """
 
     tools: tuple[str, ...] | None = None
     max_amount: float | None = None
     amount_argument: str | None = None
-    expires_at: datetime | float | None = None
+    # Input may be datetime | epoch | ISO string; stored as epoch float.
+    expires_at: datetime | float | str | None = None
     granted_by: str | None = None
 
     def __post_init__(self) -> None:
@@ -331,6 +619,14 @@ class Delegation:
                 self, "tools",
                 validate_str_collection(self.tools, "Delegation.tools"),
             )
+        if self.max_amount is not None:
+            object.__setattr__(
+                self,
+                "max_amount",
+                _strict_number(
+                    self.max_amount, "Delegation.max_amount", minimum=0.0
+                ),
+            )
         if self.amount_argument is not None and (
             not isinstance(self.amount_argument, str)
             or not self.amount_argument.strip()
@@ -338,6 +634,15 @@ class Delegation:
             raise ValueError(
                 "Delegation.amount_argument must be a non-empty string or None"
             )
+        object.__setattr__(
+            self,
+            "expires_at",
+            _validate_timestamp(
+                self.expires_at, "Delegation.expires_at",
+                require_finite=True,
+            ),
+        )
+        _optional_str(self.granted_by, "Delegation.granted_by")
 
     def covers_tool(self, tool_name: str) -> bool:
         if self.tools is None:
@@ -355,17 +660,57 @@ class ApprovalDecision:
     above ceiling, stale auth) and an audit trace that names the
     approver. Plain bool returns keep working unchanged. Never put
     secrets (tokens, OTPs) in these fields — they land in the trace.
+
+    Fields are validated at construction (#70): ``approved`` must be
+    a real bool (a truthy ``"false"`` must never read as a yes),
+    identity fields are ``str | None``, ``authenticated_at`` is a
+    datetime / epoch / ISO-8601 string normalised to epoch seconds,
+    and ``delegation`` is a ``Delegation``.
     """
 
     approved: bool = True
     approver: str | None = None
     auth_method: str | None = None
-    authenticated_at: datetime | float | None = None
+    # Input may be datetime | epoch | ISO string; stored as epoch float.
+    authenticated_at: datetime | float | str | None = None
     delegation: Delegation | None = None
     reason: str | None = None
     # Set by the gate (not the callback) when an auth-method allowlist
     # applies to this call, so the trace records required vs presented.
     required_auth_methods: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.approved, bool):
+            raise ValueError(
+                "ApprovalDecision.approved must be a bool, "
+                f"got {type(self.approved).__name__}"
+            )
+        _optional_str(self.approver, "ApprovalDecision.approver")
+        _optional_str(self.auth_method, "ApprovalDecision.auth_method")
+        _optional_str(self.reason, "ApprovalDecision.reason")
+        object.__setattr__(
+            self,
+            "authenticated_at",
+            _validate_timestamp(
+                self.authenticated_at,
+                "ApprovalDecision.authenticated_at",
+                # Type is strict; a non-finite epoch is left for the
+                # gate to deny as STALE_AUTH (existing contract).
+                require_finite=False,
+            ),
+        )
+        if self.delegation is not None and not isinstance(
+            self.delegation, Delegation
+        ):
+            raise ValueError(
+                "ApprovalDecision.delegation must be a Delegation or "
+                f"None, got {type(self.delegation).__name__}"
+            )
+        object.__setattr__(
+            self,
+            "required_auth_methods",
+            _normalise_auth_methods(self.required_auth_methods),
+        )
 
     def trace_attributes(self) -> dict[str, Any]:
         """Audit-span attributes. Identity and mandate, never secrets."""
@@ -447,30 +792,54 @@ class HumanApprovalGate:
         auth_method_amount_argument: str | None = None,
         _clock: Callable[[], float] = time.time,
     ) -> None:
-        if max_auth_age_seconds is not None and (
-            _coerce_amount(max_auth_age_seconds) is None
-            or max_auth_age_seconds <= 0
-        ):
-            raise ValueError("max_auth_age_seconds must be positive or None")
+        # Strict configured numbers (#70): bool/str/non-finite raise
+        # ValueError here instead of a raw TypeError from a later
+        # comparison; Decimal/Fraction normalise to float.
+        normalised_max_age = (
+            None
+            if max_auth_age_seconds is None
+            else _strict_number(
+                max_auth_age_seconds,
+                "max_auth_age_seconds",
+                minimum=0.0,
+                exclusive_minimum=True,
+            )
+        )
+        normalised_threshold: float | None = None
         if auth_method_amount_threshold is not None:
             if allowed_auth_methods is None:
                 raise ValueError(
                     "auth_method_amount_threshold requires allowed_auth_methods"
                 )
-            if (
-                _coerce_amount(auth_method_amount_threshold) is None
-                or auth_method_amount_threshold < 0
-            ):
-                raise ValueError(
-                    "auth_method_amount_threshold must be finite and >= 0"
-                )
+            normalised_threshold = _strict_number(
+                auth_method_amount_threshold,
+                "auth_method_amount_threshold",
+                minimum=0.0,
+            )
+        if not isinstance(require_identity, bool):
+            raise ValueError(
+                "require_identity must be a bool, "
+                f"got {type(require_identity).__name__}"
+            )
+        if auth_method_amount_argument is not None and (
+            not isinstance(auth_method_amount_argument, str)
+            or not auth_method_amount_argument.strip()
+        ):
+            raise ValueError(
+                "auth_method_amount_argument must be a non-empty "
+                "string or None"
+            )
+        if not callable(_clock):
+            raise ValueError("_clock must be callable")
         if sensitive_patterns is None:
             self.sensitive_patterns = list(self.DEFAULT_SENSITIVE_PATTERNS)
         else:
             # Bare string would iterate characters as regexes (#70).
+            # An explicit [] disables the defaults — it must not
+            # silently re-enable them.
             self.sensitive_patterns = list(validate_str_collection(
                 sensitive_patterns, "sensitive_patterns"
-            )) or list(self.DEFAULT_SENSITIVE_PATTERNS)
+            ))
             for pattern in self.sensitive_patterns:
                 try:
                     re.compile(pattern)
@@ -493,10 +862,10 @@ class HumanApprovalGate:
                     raise ValueError(
                         f"rules entries must be ApprovalRule, got {rule!r}"
                     )
-        self.max_auth_age_seconds = max_auth_age_seconds
+        self.max_auth_age_seconds = normalised_max_age
         self.require_identity = require_identity
         self.allowed_auth_methods = _normalise_auth_methods(allowed_auth_methods)
-        self.auth_method_amount_threshold = auth_method_amount_threshold
+        self.auth_method_amount_threshold = normalised_threshold
         self.auth_method_amount_argument = auth_method_amount_argument
         self._clock = _clock
 
@@ -526,12 +895,18 @@ class HumanApprovalGate:
             if re.search(pattern, normalised, flags=re.IGNORECASE):
                 return True
         if arguments is not None:
-            if any(rule.matches(name, arguments) for rule in self.rules):
+            # One traversal shared by every rule + step-up (#70 r3).
+            scan = _scan_arguments(arguments)
+            if any(
+                rule.matches(name, arguments, scan) for rule in self.rules
+            ):
                 return True
-            return self._step_up_triggered(arguments)
+            return self._step_up_triggered(arguments, scan)
         return False
 
-    def _step_up_triggered(self, arguments: dict[str, Any]) -> bool:
+    def _step_up_triggered(
+        self, arguments: dict[str, Any], scan: _ArgumentScan | None = None
+    ) -> bool:
         """True when the auth-method amount threshold demands approval.
 
         The threshold is a trigger, not just a validator: a gate
@@ -550,13 +925,19 @@ class HumanApprovalGate:
             or self.auth_method_amount_threshold is None
         ):
             return False
-        amount = self._call_amount(self.auth_method_amount_argument, arguments)
+        if scan is None:
+            scan = _scan_arguments(arguments)
+        amount = self._call_amount(
+            self.auth_method_amount_argument, arguments, scan
+        )
         if amount is not None:
             return abs(amount) > self.auth_method_amount_threshold
-        return any(
+        # Unverifiable amount, or an uninspectable payload that could
+        # hide one: trigger, fail closed.
+        return scan.truncated or any(
             value is not None
             for _name, value in _amount_values(
-                arguments, self.auth_method_amount_argument
+                arguments, self.auth_method_amount_argument, scan
             )
         )
 
@@ -582,7 +963,39 @@ class HumanApprovalGate:
                 tool_name or action_description.split()[0], arguments or {}
             )
         )
-        raw = approval_callback(request)
+        try:
+            raw = approval_callback(request)
+        except (CancelledError, KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as err:
+            # A crashing approver is not an approval: deny
+            # fail-closed with a typed reason instead of leaking a
+            # raw exception adapters may not map to a denial (#70).
+            # Only the exception type is named — its message may
+            # carry argument values/secrets into persisted traces.
+            raise ApprovalRejectedError(
+                "Operation rejected: approval_callback raised "
+                f"{type(err).__name__}; denying fail-closed",
+                reason_code=DenialReason.INVALID_APPROVAL,
+                tool=tool_name,
+                arguments=arguments,
+            ) from err
+        if inspect.isawaitable(raw):
+            # Async callback wired into the sync gate: close the
+            # coroutine (no "never awaited" warning) and deny with
+            # the actual fix named, not a generic type error.
+            close = getattr(raw, "close", None)
+            if callable(close):
+                close()
+            raise ApprovalRejectedError(
+                "Operation rejected: approval_callback returned an "
+                "awaitable; request_approval is synchronous — pass a "
+                "sync callback returning bool/ApprovalDecision; "
+                "denying fail-closed",
+                reason_code=DenialReason.INVALID_APPROVAL,
+                tool=tool_name,
+                arguments=arguments,
+            )
         if isinstance(raw, bool):
             decision = ApprovalDecision(approved=raw)
         elif isinstance(raw, ApprovalDecision):
@@ -598,7 +1011,8 @@ class HumanApprovalGate:
         # Stamp what this call required so ALLOW and DENY traces both
         # record required vs presented method. The gate owns this
         # field; a callback-supplied value is overwritten/cleared.
-        required = self._required_auth_methods(tool_name, arguments or {})
+        scan = _scan_arguments(arguments or {})
+        required = self._required_auth_methods(tool_name, arguments or {}, scan)
         if required is not None or decision.required_auth_methods is not None:
             decision = replace(decision, required_auth_methods=required)
         if decision.approved is not True:
@@ -619,11 +1033,51 @@ class HumanApprovalGate:
                 tool=tool_name,
                 arguments=arguments,
             )
-        self._validate_decision(decision, tool_name, arguments or {})
+        self._validate_decision(decision, tool_name, arguments or {}, scan)
         return decision
 
+    async def _request_approval_async(
+        self,
+        action_description: str,
+        approval_callback: Callable[..., Any],
+        tool_name: str | None = None,
+        arguments: dict[str, Any] | None = None,
+    ) -> ApprovalDecision:
+        """Async-callback variant used by ToolRunner (internal).
+
+        Awaits the callback, then runs the identical validation as
+        the sync path. Cancellation propagates; other callback
+        failures deny fail-closed.
+        """
+        request = (
+            action_description
+            if isinstance(action_description, ApprovalRequest)
+            else ApprovalRequest(
+                tool_name or action_description.split()[0], arguments or {}
+            )
+        )
+        try:
+            raw = await approval_callback(request)
+        except (CancelledError, KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as err:
+            raise ApprovalRejectedError(
+                "Operation rejected: approval_callback raised "
+                f"{type(err).__name__}; denying fail-closed",
+                reason_code=DenialReason.INVALID_APPROVAL,
+                tool=tool_name,
+                arguments=arguments,
+            ) from err
+        return self.request_approval(
+            request, lambda _r: raw,
+            tool_name=tool_name, arguments=arguments,
+        )
+
     def _required_auth_methods(
-        self, tool_name: str | None, arguments: dict[str, Any]
+        self,
+        tool_name: str | None,
+        arguments: dict[str, Any],
+        scan: _ArgumentScan | None = None,
     ) -> tuple[str, ...] | None:
         """Auth methods this call demands, or None if unrestricted.
 
@@ -644,7 +1098,7 @@ class HumanApprovalGate:
                 narrow(self.allowed_auth_methods)
             else:
                 amount = self._call_amount(
-                    self.auth_method_amount_argument, arguments
+                    self.auth_method_amount_argument, arguments, scan
                 )
                 if (
                     amount is None
@@ -654,7 +1108,7 @@ class HumanApprovalGate:
         if tool_name is not None:
             for rule in self.rules:
                 if rule.allowed_auth_methods is not None and rule.matches(
-                    tool_name, arguments
+                    tool_name, arguments, scan
                 ):
                     narrow(rule.allowed_auth_methods)  # type: ignore[arg-type]
         if required is None:
@@ -666,6 +1120,7 @@ class HumanApprovalGate:
         decision: ApprovalDecision,
         tool_name: str | None,
         arguments: dict[str, Any],
+        scan: _ArgumentScan | None = None,
     ) -> None:
         """Identity, freshness and delegation checks. Deny = raise."""
         now = self._clock()
@@ -689,7 +1144,7 @@ class HumanApprovalGate:
         # A non-finite amount compares False against every ceiling and
         # threshold, so it can never be verified — deny it outright,
         # delegation or not.
-        for name, value in _amount_values(arguments, None):
+        for name, value in _amount_values(arguments, None, scan):
             if self._is_nonfinite_amount(value):
                 deny(
                     f"amount argument '{name}' is not a finite number; "
@@ -718,6 +1173,17 @@ class HumanApprovalGate:
                 , DenialReason.STALE_AUTH)
 
         required_methods = decision.required_auth_methods
+        if required_methods is not None and (
+            isinstance(required_methods, (str, bytes))
+            or not all(isinstance(m, str) for m in required_methods)
+        ):
+            # Forged past construction validation: a bare string
+            # would substring-match presented methods. Deny.
+            deny(
+                "required_auth_methods is not a collection of method "
+                "names; denying fail-closed",
+                DenialReason.INVALID_APPROVAL,
+            )
         if required_methods is not None:
             presented = (
                 decision.auth_method.strip().lower()
@@ -741,6 +1207,11 @@ class HumanApprovalGate:
         delegation = decision.delegation
         if delegation is None:
             return
+        if not isinstance(delegation, Delegation):
+            deny(
+                "delegation is not a Delegation; denying fail-closed",
+                DenialReason.INVALID_APPROVAL,
+            )
         expires_at = _to_epoch(delegation.expires_at)
         if expires_at is not None and not math.isfinite(expires_at):
             deny(
@@ -758,20 +1229,24 @@ class HumanApprovalGate:
                 f"{list(delegation.tools or ())}"
             , DenialReason.DELEGATION_SCOPE)
         if delegation.max_amount is not None:
-            if _coerce_amount(delegation.max_amount) is None:
+            _ceiling = _coerce_amount(delegation.max_amount)
+            if _ceiling is None or not math.isfinite(_ceiling):
                 deny("delegation max_amount is not a finite number", DenialReason.DELEGATION_CEILING)
-            amount = self._call_amount(delegation.amount_argument, arguments)
+            amount = self._call_amount(
+                delegation.amount_argument, arguments, scan
+            )
             if amount is None:
                 deny(
                     "delegation caps amount at "
                     f"{delegation.max_amount} but no amount argument could be "
                     "verified for this call; denying fail-closed"
                 , DenialReason.DELEGATION_CEILING)
-            elif abs(amount) > delegation.max_amount:
-                # Threshold yes, argument value no (#59).
+            elif abs(amount) > _ceiling:  # type: ignore[operator]
+                # Threshold yes, argument value no (#59). Compare
+                # against the coerced ceiling, never the raw field.
                 deny(
                     "amount exceeds delegation ceiling "
-                    f"{delegation.max_amount}"
+                    f"{_ceiling:g}"
                 , DenialReason.DELEGATION_CEILING)
 
     @staticmethod
@@ -780,13 +1255,28 @@ class HumanApprovalGate:
 
     @staticmethod
     def _call_amount(
-        amount_argument: str | None, arguments: dict[str, Any]
+        amount_argument: str | None,
+        arguments: dict[str, Any],
+        scan: _ArgumentScan | None = None,
     ) -> float | None:
+        if scan is None:
+            scan = _scan_arguments(arguments)
+        if scan.truncated and not (
+            amount_argument and "." in amount_argument
+        ):
+            # An uninspectable part of the payload could hold a
+            # larger amount: unverifiable, fail closed. (An exact
+            # dotted path is verified by construction.)
+            return None
         amounts: list[float] = []
-        for _name, raw in _amount_values(arguments, amount_argument):
+        for name, raw in _amount_values(arguments, amount_argument, scan):
             amount = _coerce_amount(raw)
             if amount is None:
                 return None
+            if amount_argument is None:
+                # Auto-detected minor units normalise to major so
+                # amount=5 beside amount_cents=900 binds as 9.
+                amount *= _minor_unit_scale(name)
             amounts.append(amount)
         if not amounts:
             return None

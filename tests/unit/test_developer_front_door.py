@@ -201,5 +201,12 @@ def test_runner_denial_reason_codes():
     runner = ToolRunner(registry=registry, allowed_tools=[])
     result = asyncio.run(runner.execute("echo", {"x": 1}))
     assert result.reason_code is DenialReason.NOT_ALLOWLISTED
+    # Allowlist first (matches Harness.check): unregistered +
+    # non-allowlisted is NOT_ALLOWLISTED, not TOOL_NOT_FOUND.
     missing = asyncio.run(runner.execute("nope", {}))
-    assert missing.reason_code is DenialReason.TOOL_NOT_FOUND
+    assert missing.reason_code is DenialReason.NOT_ALLOWLISTED
+    runner_all = ToolRunner(
+        registry=registry, allowed_tools=ALLOW_ALL_TOOLS
+    )
+    missing_all = asyncio.run(runner_all.execute("nope", {}))
+    assert missing_all.reason_code is DenialReason.TOOL_NOT_FOUND

@@ -162,3 +162,33 @@ def test_otel_bridge_exports_nested_spans(monkeypatch, tmp_path: Path) -> None:
         assert len(load_trace(tracer.trace_file)) == 2
     finally:
         provider.shutdown()
+
+
+def test_abandoned_tracer_closes_file_without_resource_warning(
+    tmp_path: Path,
+) -> None:
+    """A tracer dropped without close() must not leak its handle.
+
+    Regression (CI, Python 3.11): unclosed trace files from earlier
+    tests were garbage-collected inside a later test's
+    catch_warnings block, failing it with a stray ResourceWarning.
+    """
+    import gc
+    import warnings
+
+    tracer = AirframeTracer(trace_dir=tmp_path)
+    with tracer.start_span("offline"):
+        pass
+    trace_file = tracer.trace_file
+    # A reference cycle (as harness <-> budget <-> tracer forms)
+    # defers collection to the cyclic GC, which is when the
+    # unclosed-file warning used to surface in an unrelated test.
+    tracer.self_ref = tracer  # type: ignore[attr-defined]
+    del tracer
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        gc.collect()
+    assert [
+        w for w in caught if issubclass(w.category, ResourceWarning)
+    ] == []
+    assert [span.name for span in load_trace(trace_file)] == ["offline"]

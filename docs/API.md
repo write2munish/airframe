@@ -35,8 +35,17 @@ def delete_customer_record(customer_id: str) -> dict: ...
 - `harness.check(tool, arguments)` dry-runs policy: returns a
   `GovernanceDecision` (allowed / requires_approval / reason_code)
   without executing, reserving budget, or invoking the callback.
-- Sync governed functions are safe inside a running event loop
-  (notebooks, FastAPI); async stay async.
+- Sync governed functions work inside a running event loop
+  (notebooks, FastAPI) but block their caller by contract; async
+  stay async. In async code prefer `await harness.call(...)` or an
+  async tool: sync tools and sync approval callbacks invoked
+  through the async pipeline run in a worker thread so they cannot
+  freeze the event loop (cancelling the awaiting task propagates
+  `CancelledError`; a sync tool already running in its thread
+  cannot be killed and may still complete — verify outcome before
+  retrying). Async approval callbacks are awaited; a callback that
+  raises denies fail-closed (`invalid_approval`) instead of
+  crashing the pipeline.
 - Mount the same harness: `harness.langgraph(tools)`,
   `harness.crewai(tools)`, `harness.openai_agents(tools)`,
   `harness.mcp(session)`.
@@ -86,19 +95,30 @@ outside delegation scope, amount above the delegation ceiling
 closed), authentication older than `max_auth_age_seconds`, and —
 with `require_identity=True` — approvals naming no approver.
 
-Amount detection looks inside nested dicts/models, not just
-top-level arguments: `payment={"amount": 9000}` binds rules,
-delegation ceilings and step-up thresholds, as do amount-like names
-(`refund_amount`, `grand_total`, `amount_cents`). Minor-unit fields
-compare raw — set the threshold in minor units
-(`ApprovalRule(..., "amount_cents", gt=500_000)` for ₹/$5,000.00).
-`ApprovalRule` arguments may also be dotted paths
-(`"payment.amount"`). A rule naming a tool outside `allowed_tools`,
-or an argument the registered tool does not have, warns at
+Amount detection looks inside nested dicts/models/dataclasses/
+NamedTuples, not just top-level arguments:
+`payment={"amount": 9000}` binds rules, delegation ceilings and
+step-up thresholds, as do amount-like names (`refund_amount`,
+`grand_total`, `totalAmount`, `priceCents`, `transfer_value`,
+`payout`, `fee`, `amt`, currency-suffixed `refund_inr`).
+Metadata names are not amounts (`price_id`, `total_count`).
+Auto-detected minor units normalise to major units
+(`amount=5` beside `amount_cents=900` binds as 9); an explicitly
+named argument compares raw - set its threshold in its units
+(`ApprovalRule(..., "amount_cents", gt=500_000)` for 5,000.00).
+A payload nested too deep / too large to inspect fully fails
+closed (approval required; delegation ceilings deny) instead of
+treating a hidden amount as absent. `ApprovalRule` arguments may
+also be dotted paths (`"payment.amount"`). A rule naming a tool
+outside `allowed_tools`, a near-miss tool name under
+`ALLOW_ALL_TOOLS`, or an argument the registered tool does not
+have (nested fields and dotted tails checked; adapter schemas
+used for MCP/OpenAI `**kwargs` forwarders) warns at
 construction/registration instead of silently never matching, and
-bare-string policy collections (`Delegation(tools="refund_*")`,
+bare-string policy collections (`Delegation(tools="refund_*"`,
 `allowed_tools="get_balance"`) raise instead of iterating
-characters (#70).
+characters (#70). `HumanApprovalGate(sensitive_patterns=[])`
+disables the default sensitive-name patterns.
 
 Freshness is not strength: a fresh SMS OTP is still not a passkey.
 `allowed_auth_methods` ranks methods, optionally as step-up auth
@@ -130,6 +150,14 @@ reservation = budget.reserve(estimated_cost_usd=0.40, label="model call")
 budget.reconcile(reservation, input_tokens=1200, output_tokens=300, cost_usd=0.30)
 budget.refund(reservation)                     # failed call: budget restored
 ```
+
+A tool that ran and raised refunds its reservation. Known
+residual: a charge-then-timeout tool may have spent real money
+before failing, and the refund then understates spend — if your
+tools report actual spend on failure, reconcile it via
+`BudgetTracker.record_usage` in the tool wrapper. `record_usage` respects active reservations, and a
+final commit that crosses the ceiling after execution commits the
+spend and logs the breach without discarding the result.
 
 Reservations are atomic under concurrency — parallel agents cannot
 overshoot the ceiling. Overshoot raises `BudgetExceededError` at
@@ -264,11 +292,23 @@ commit. `audit_policy="fail_closed"` (default, on `Harness`,
 cannot be written — checked before execution, and mid-run write
 failures surface the same way; `audit_policy="best_effort"` logs a
 warning and executes anyway, accepting a missing audit record.
-Adapters render an audit failure to the agent instead of crashing
-the framework loop: `DENIED ... [audit_write_failed]` when the tool
-never ran, but `EXECUTED ... [audit_write_failed]: ... Do NOT retry`
-(with the result) when execution completed before the write failed —
-a plain refusal there invites a retry that double-executes (#70). `harness.flush()` fsyncs buffered
+Trace files are created `0600` (directory `0700`) since spans can
+name approvers; agent-controlled strings in spans are truncated
+to bounded lengths. `load_trace` skips truncated/malformed lines
+instead of failing the whole trace. Cancellation and
+KeyboardInterrupt always surface as themselves, never masked as
+an audit-write failure. Adapters render governance failures to the agent instead of
+crashing the framework loop: `DENIED ... [<kind>]` when the tool
+never ran, but `EXECUTED ...` when it already ran - execution
+error (`[execution_error]`, side effect may stand, verify before
+retrying), stall after execution (`[stall_detected]`), or audit
+failure after success (`[audit_write_failed]: ... Do NOT retry`,
+with the result). A plain refusal there invites a retry that
+double-executes (#70). `GovernanceDenied.executed` carries the
+same distinction programmatically. On MCP, an executed-but-
+unaudited success returns `isError: False` with the EXECUTED text
+so clients do not treat it as a tool error and retry; denials and
+executed-but-failed calls return `isError: True`. `harness.flush()` fsyncs buffered
 spans; `harness.close()` flushes and closes (idempotent, no-op with
 `trace=False`; `Harness` is also a context manager).
 

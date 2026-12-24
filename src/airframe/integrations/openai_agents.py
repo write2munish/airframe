@@ -28,12 +28,16 @@ from airframe.governance import (
     AuditWriteError,
     BudgetTracker,
     HumanApprovalGate,
+    StallDetectedError,
 )
+from airframe.governance.errors import safe_json_dumps
 from airframe.harness import (
     GovernanceDenied,
     Harness,
     denial_text,
     resolve_adapter_trace,
+    schema_argument_names,
+    warn_ignored_adapter_kwargs,
 )
 from airframe.telemetry import AirframeTracer
 
@@ -82,25 +86,40 @@ def govern_tools(
             audit_policy=audit_policy,
         )
 
+    else:
+        warn_ignored_adapter_kwargs(
+            harness, allowed_tools=allowed_tools,
+            approval_callback=approval_callback, budget=budget,
+            estimated_cost_usd=estimated_cost_usd,
+            approval_gate=approval_gate, tracer=tracer, trace=trace,
+            audit_policy=audit_policy,
+        )
     def make_governed(tool: Any) -> Any:
         original_invoke = tool.on_invoke_tool
 
         async def _forward(**kwargs: Any) -> Any:
-            return await original_invoke(_current_ctx.get(), json.dumps(kwargs))
+            return await original_invoke(_current_ctx.get(), safe_json_dumps(kwargs))
 
         harness.registry.register(_forward, name=tool.name)
+        known = schema_argument_names(
+            getattr(tool, "params_json_schema", None)
+        )
+        if known is not None:
+            harness._warn_rule_argument_typos(tool.name, known[0], known[1])
 
         async def governed_invoke(ctx: Any, input_json: str) -> Any:
             try:
                 arguments = json.loads(input_json) if input_json else {}
-            except json.JSONDecodeError:
+            except ValueError:
+                # JSONDecodeError, and huge-int digit-limit errors:
+                # malformed input governs as empty, never crashes.
                 arguments = {}
             if not isinstance(arguments, dict):
                 arguments = {"value": arguments}
             token = _current_ctx.set(ctx)
             try:
                 return await harness.call(tool.name, arguments)
-            except (GovernanceDenied, AuditWriteError) as err:
+            except (GovernanceDenied, AuditWriteError, StallDetectedError) as err:
                 return denial_text(err)
             finally:
                 _current_ctx.reset(token)

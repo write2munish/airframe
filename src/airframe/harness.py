@@ -26,14 +26,17 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import difflib
 import functools
 import inspect
 import logging
 import math
 import threading
 import warnings
-from dataclasses import dataclass, field
-from typing import Any, Callable, Literal
+from dataclasses import dataclass, field, fields, is_dataclass
+from typing import Any, Callable, Literal, get_args, get_origin
+
+from pydantic import BaseModel
 
 from airframe.governance import (
     ApprovalDecision,
@@ -44,6 +47,7 @@ from airframe.governance import (
     BudgetTracker,
     DenialReason,
     HumanApprovalGate,
+    StallDetectedError,
     StallDetector,
 )
 from airframe.governance.errors import (
@@ -51,10 +55,13 @@ from airframe.governance.errors import (
     _AllowAllTools,
     format_validation_error,
     redact_argument_values,
+    safe_str,
     validate_str_collection,
 )
+from airframe.governance.errors import GovernanceDenied as GovernanceDenied
 from airframe.telemetry import AirframeTracer
 from airframe.tools import ToolRegistry, ToolRunner
+from airframe.tools.registry import is_async_callable
 
 logger = logging.getLogger("airframe")
 
@@ -63,23 +70,50 @@ def denial_text(err: BaseException) -> str:
     """Render a governance failure as an adapter denial string.
 
     Adapters return this to the agent instead of crashing the
-    framework loop — including ``AuditWriteError`` (#65). When the
-    tool already executed before the audit write failed, the text
-    must not read as a plain refusal (#70): it says EXECUTED, tells
-    the agent not to retry (a retry could double-execute, e.g. a
-    second refund), and carries the result/error. Only a call that
-    never ran reads DENIED.
+    framework loop — including ``AuditWriteError`` (#65) and
+    ``StallDetectedError``. When the tool already executed — it
+    succeeded but the audit write failed, or it ran and raised
+    (charge-then-timeout) — the text must not read as a plain
+    refusal (#70): it says EXECUTED, warns the side effect may
+    stand, and tells the agent not to blindly retry (a retry could
+    double-execute, e.g. a second refund). Only a call that never
+    ran reads DENIED.
     """
     if isinstance(err, GovernanceDenied):
-        return f"DENIED by Airframe governance [{err.kind.value}]: {err}"
+        if err.executed:
+            return (
+                f"EXECUTED by Airframe governance [{err.kind.value}]: "
+                f"the tool '{err.tool}' already ran and failed: {err}. "
+                f"Its side effect may stand — do NOT assume it did "
+                f"not happen, and do NOT retry blindly; verify the "
+                f"outcome first."
+            )
+        return (
+            f"DENIED by Airframe governance [{err.kind.value}]: "
+            f"{safe_str(err)[:1000]}"
+        )
+    if isinstance(err, StallDetectedError):
+        if err.executed:
+            return (
+                f"EXECUTED by Airframe governance "
+                f"[{DenialReason.STALL_DETECTED.value}]: {err} "
+                f"The tool already ran; its side effect may stand — "
+                f"do NOT retry blindly; verify the outcome first."
+            )
+        return (
+            f"DENIED by Airframe governance "
+            f"[{DenialReason.STALL_DETECTED.value}]: {err} "
+            f"(the tool did not execute)"
+        )
     result = getattr(err, "result", None)
     executed = result is not None and (
-        result.success
+        getattr(result, "executed", False)
+        or result.success
         or result.reason_code is DenialReason.EXECUTION_ERROR
     )
     if executed and result is not None:
         if result.success:
-            outcome = f"result: {result.output!r}"[:600]
+            outcome = f"result: {safe_str(result.output)!r}"[:600]
         else:
             outcome = f"tool error: {result.error}"[:600]
         return (
@@ -95,6 +129,19 @@ def denial_text(err: BaseException) -> str:
         f"[{DenialReason.AUDIT_WRITE_FAILED.value}]: {err} "
         f"(the tool did not execute)"
     )
+
+
+def denial_is_error(err: BaseException) -> bool:
+    """MCP ``isError`` for a governance failure.
+
+    A tool that executed successfully but whose audit record failed
+    is not a tool error: ``isError=True`` invites clients/agents to
+    retry and double-execute. It returns ``isError=False`` with the
+    EXECUTED text (result included). Denials and executed-but-failed
+    calls are errors.
+    """
+    result = getattr(err, "result", None)
+    return not (result is not None and result.success)
 
 
 def resolve_adapter_trace(
@@ -116,34 +163,31 @@ def resolve_adapter_trace(
     return True if trace is None else trace
 
 
-class GovernanceDenied(Exception):
-    """A governed call was denied before execution.
+def warn_ignored_adapter_kwargs(
+    harness: "Harness", **kwargs: Any
+) -> None:
+    """Warn when adapter kwargs are silently ignored beside harness=.
 
-    Structured: ``kind``/``reason_code`` (a :class:`DenialReason`),
-    ``reason``, ``trace_id``, ``tool`` and ``arguments`` — never
-    string-match the message.
+    ``govern_tools(tools, harness=h, audit_policy="best_effort")``
+    used to drop the policy on the floor; the harness owns policy,
+    so say so instead of pretending it applied (#70).
     """
-
-    def __init__(
-        self,
-        message: str,
-        reason_code: DenialReason | None = None,
-        tool: str | None = None,
-        arguments: dict[str, Any] | None = None,
-        *,
-        kind: DenialReason | None = None,
-        trace_id: str | None = None,
-    ) -> None:
-        super().__init__(message)
-        # One denial type: kind (alias reason_code), reason, trace_id.
-        # Generic DENIED when unspecified — defaulting to
-        # APPROVAL_REJECTED mislabels every other denial (#61).
-        self.kind = kind or reason_code or DenialReason.DENIED
-        self.reason_code = self.kind
-        self.reason = message
-        self.trace_id = trace_id
-        self.tool = tool
-        self.arguments = dict(arguments or {})
+    ignored = []
+    for name, value in kwargs.items():
+        if value is None:
+            continue
+        if name == "estimated_cost_usd" and not value:
+            continue
+        if name == "audit_policy" and value == harness.audit_policy:
+            continue
+        ignored.append(name)
+    if ignored:
+        warnings.warn(
+            f"adapter argument(s) {', '.join(sorted(ignored))} ignored "
+            "because harness= was supplied; configure them on the "
+            "Harness instead",
+            UserWarning, stacklevel=3,
+        )
 
 
 @dataclass(frozen=True)
@@ -164,6 +208,12 @@ def run_sync(coro_factory: Callable[[], Any]) -> Any:
     Notebooks and FastAPI handlers already have a loop, where
     ``asyncio.run`` crashes; there the coroutine runs on a helper
     thread (context preserved) and its result/exception propagates.
+    A synchronous API cannot return a result without blocking its
+    caller: calling this (or a sync governed wrapper) from an event
+    loop thread blocks that loop for the call's duration — prefer
+    the async governed variant / ``await harness.call(...)`` in
+    async code. The helper thread is a daemon, so KeyboardInterrupt
+    in the caller is not held hostage at process exit.
     """
     try:
         asyncio.get_running_loop()
@@ -178,12 +228,151 @@ def run_sync(coro_factory: Callable[[], Any]) -> Any:
         except BaseException as err:  # propagate to the calling thread
             result["error"] = err
 
-    thread = threading.Thread(target=lambda: ctx.run(_thread))
+    thread = threading.Thread(target=lambda: ctx.run(_thread), daemon=True)
     thread.start()
     thread.join()
     if "error" in result:
         raise result["error"]
     return result.get("value")
+
+
+def _collect_annotation_names(
+    annotation: Any,
+    prefix: str,
+    names: set[str],
+    paths: set[str],
+    seen: set[int],
+) -> bool:
+    """Collect nested field names/paths from a parameter annotation.
+
+    Returns True when the structure is unknown (``Any``/``dict``/
+    unresolved): a plain-name rule could match inside it, so typo
+    warnings must stay silent rather than false-positive.
+    """
+    if annotation is Any or annotation is object or isinstance(annotation, str):
+        return True
+    origin = get_origin(annotation)
+    if origin is not None:
+        unknown = origin is dict
+        for arg in get_args(annotation):
+            if arg is type(None):
+                continue
+            unknown = _collect_annotation_names(
+                arg, prefix, names, paths, seen
+            ) or unknown
+        return unknown
+    if not isinstance(annotation, type):
+        return True
+    if annotation in (dict, list, set, tuple):
+        return True
+    field_types: dict[str, Any] | None = None
+    if issubclass(annotation, BaseModel):
+        field_types = {
+            name: info.annotation
+            for name, info in annotation.model_fields.items()
+        }
+    elif is_dataclass(annotation):
+        try:
+            hints = __import__("typing").get_type_hints(annotation)
+        except Exception:
+            hints = {}
+        field_types = {
+            f.name: hints.get(f.name, f.type) for f in fields(annotation)
+        }
+    elif hasattr(annotation, "_fields"):
+        try:
+            hints = __import__("typing").get_type_hints(annotation)
+        except Exception:
+            hints = {}
+        field_types = {f: hints.get(f, Any) for f in annotation._fields}
+    elif hasattr(annotation, "__annotations__") and getattr(
+        annotation, "__total__", None
+    ) is not None:
+        field_types = dict(annotation.__annotations__)
+    if field_types is None:
+        return False  # scalar parameter: structure fully known
+    if id(annotation) in seen:
+        return False
+    seen.add(id(annotation))
+    unknown = False
+    for field_name, field_ann in field_types.items():
+        names.add(field_name)
+        path = f"{prefix}.{field_name}" if prefix else field_name
+        paths.add(path)
+        unknown = _collect_annotation_names(
+            field_ann, path, names, paths, seen
+        ) or unknown
+    return unknown
+
+
+def model_argument_names(
+    model: Any,
+) -> tuple[set[str], set[str]] | None:
+    """(names, dotted paths) from a pydantic args_schema, or None."""
+    if not (isinstance(model, type) and issubclass(model, BaseModel)):
+        return None
+    names: set[str] = set()
+    paths: set[str] = set()
+    _collect_annotation_names(model, "", names, paths, set())
+    return names, paths
+
+
+def schema_argument_names(
+    schema: Any,
+) -> tuple[set[str], set[str]] | None:
+    """(names, dotted paths) from a JSON-schema dict, or None."""
+    if not isinstance(schema, dict) or not schema.get("properties"):
+        return None
+    names: set[str] = set()
+    paths: set[str] = set()
+    defs = schema.get("$defs") or schema.get("definitions") or {}
+
+    def walk(node: Any, prefix: str, depth: int) -> None:
+        if not isinstance(node, dict) or depth > 8:
+            return
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.rsplit("/", 1)[-1] in defs:
+            walk(defs[ref.rsplit("/", 1)[-1]], prefix, depth + 1)
+        for key in ("allOf", "anyOf", "oneOf"):
+            for sub in node.get(key) or []:
+                walk(sub, prefix, depth + 1)
+        walk(node.get("items"), prefix, depth + 1)
+        for prop, sub in (node.get("properties") or {}).items():
+            names.add(prop)
+            path = f"{prefix}.{prop}" if prefix else prop
+            paths.add(path)
+            walk(sub, path, depth + 1)
+
+    walk(schema, "", 0)
+    return (names, paths) if names else None
+
+
+def payload_argument_names(
+    arguments: dict[str, Any],
+) -> tuple[set[str], set[str]]:
+    """(names, dotted paths) observed in an actual call payload."""
+    names: set[str] = set()
+    paths: set[str] = set()
+    stack: list[tuple[Any, str, int]] = [(arguments, "", 0)]
+    seen: set[int] = set()
+    while stack:
+        value, prefix, depth = stack.pop()
+        if depth > 8 or id(value) in seen:
+            continue
+        if isinstance(value, dict):
+            seen.add(id(value))
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    continue
+                names.add(key)
+                path = f"{prefix}.{key}" if prefix else key
+                paths.add(path)
+                stack.append((item, path, depth + 1))
+        elif isinstance(value, (list, tuple)):
+            seen.add(id(value))
+            for item in value:
+                stack.append((item, prefix, depth + 1))
+    return names, paths
 
 
 class Harness:
@@ -229,7 +418,11 @@ class Harness:
                         f"never match — check for a typo",
                         UserWarning, stacklevel=2,
                     )
-        if not math.isfinite(estimated_cost_usd) or estimated_cost_usd < 0:
+        try:
+            _cost_finite = math.isfinite(estimated_cost_usd)
+        except OverflowError:
+            _cost_finite = False
+        if not _cost_finite or estimated_cost_usd < 0:
             raise ValueError("estimated_cost_usd must be finite and >= 0")
         self.registry = ToolRegistry()
         self._approval_required_tools: set[str] = set()
@@ -259,7 +452,16 @@ class Harness:
                 "trace must be True, False, or an AirframeTracer"
             )
         self.tracer = resolved_tracer
+        if audit_policy not in ("fail_closed", "best_effort"):
+            raise ValueError(
+                "audit_policy must be 'fail_closed' or 'best_effort'"
+            )
         self.audit_policy = audit_policy
+        # Failed-tool budget: a tool that ran and raised refunds
+        # its reservation. Charge-then-timeout tools may have spent
+        # real money before failing; that residual is documented in
+        # docs/API.md (reconcile actuals via BudgetTracker directly
+        # if your tools report spend on failure).
         self.runner = ToolRunner(
             registry=self.registry,
             allowed_tools=allowed_tools,
@@ -276,29 +478,85 @@ class Harness:
             budget.tracer = resolved_tracer
         self.estimated_cost_usd = estimated_cost_usd
 
-    def _warn_rule_argument_typos(self, tool_name: str) -> None:
-        """Warn once when an ApprovalRule names an argument the
-        registered tool does not have — it would silently never
-        match (#70). Skipped for **kwargs tools (any argument is
-        possible) and dotted paths whose head is a real parameter."""
-        if tool_name not in self.registry:
+    def _warn_rule_argument_typos(
+        self,
+        tool_name: str,
+        known_names: set[str] | None = None,
+        known_paths: set[str] | None = None,
+        observed: bool = False,
+    ) -> None:
+        """Warn once when an ApprovalRule can never match (#70).
+
+        Covers: a rule tool name that is a near-miss of a registered
+        tool (the ALLOW_ALL_TOOLS blind spot — no allowlist to check
+        against), a rule argument the tool does not have at any
+        nesting depth, and a dotted path whose tail is not a field
+        of the nested model. Plain names matching nested model
+        fields do not warn. ``known_names``/``known_paths`` come
+        from adapter schemas (MCP/OpenAI ``**kwargs`` forwarders
+        hide the real parameters) or, with ``observed=True``, from
+        an actual MCP call payload.
+        """
+        rules = self.runner.approval_gate.rules
+        if not rules:
             return
-        reg_tool = self.registry.get(tool_name)
-        if reg_tool.args_model.model_config.get("extra") == "allow":
-            return
-        params = set(reg_tool.args_model.model_fields)
-        for rule in self.runner.approval_gate.rules:
+        allowed = self.runner.allowed_tools
+        for rule in rules:
+            if rule.tool == tool_name or rule.tool in self.registry:
+                continue
+            if isinstance(allowed, list) and rule.tool in allowed:
+                continue
+            key = (f"tool:{rule.tool}", tool_name)
+            if key in self._rule_warned:
+                continue
+            if difflib.SequenceMatcher(
+                None, rule.tool, tool_name
+            ).ratio() >= 0.8:
+                self._rule_warned.add(key)
+                warnings.warn(
+                    f"ApprovalRule tool {rule.tool!r} is not registered "
+                    f"and looks like a typo of {tool_name!r}; the rule "
+                    f"can never match unless {rule.tool!r} is also "
+                    f"registered — check for a typo",
+                    UserWarning, stacklevel=3,
+                )
+        unknown_structure = False
+        if known_names is None:
+            if tool_name not in self.registry:
+                return
+            reg_tool = self.registry.get(tool_name)
+            if reg_tool.args_model.model_config.get("extra") == "allow":
+                return  # **kwargs tool: any argument is possible
+            names = set(reg_tool.args_model.model_fields)
+            paths = set(names)
+            seen: set[int] = set()
+            for field_name, info in reg_tool.args_model.model_fields.items():
+                unknown_structure = _collect_annotation_names(
+                    info.annotation, field_name, names, paths, seen
+                ) or unknown_structure
+        else:
+            names = known_names
+            paths = known_paths if known_paths is not None else set(names)
+        for rule in rules:
             if rule.tool != tool_name:
                 continue
-            head = rule.argument.split(".")[0]
-            if head in params or (tool_name, rule.argument) in self._rule_warned:
+            if "." in rule.argument:
+                if rule.argument in paths or unknown_structure:
+                    continue
+            elif rule.argument in names or unknown_structure:
+                continue
+            if (tool_name, rule.argument) in self._rule_warned:
                 continue
             self._rule_warned.add((tool_name, rule.argument))
+            suffix = (
+                " (based on arguments seen; ignore if the argument "
+                "is optional)" if observed else ""
+            )
             warnings.warn(
                 f"ApprovalRule argument {rule.argument!r} is not a "
                 f"parameter of tool {tool_name!r} "
-                f"(parameters: {sorted(params)}); the rule can never "
-                f"match — check for a typo",
+                f"(parameters: {sorted(names)[:20]}); the rule can "
+                f"never match — check for a typo{suffix}",
                 UserWarning, stacklevel=3,
             )
 
@@ -365,6 +623,7 @@ class Harness:
     async def call(self, name: str, arguments: dict[str, Any]) -> Any:
         """Execute a registered tool through the full pipeline."""
         self._warn_rule_argument_typos(name)
+        audit_unavailable = False
         if self.tracer is not None:
             # Write-check the audit trace before reserving budget or
             # executing: on a read-only filesystem this fails closed
@@ -375,12 +634,14 @@ class Harness:
             except AuditWriteError:
                 if self.audit_policy != "best_effort":
                     raise
+                audit_unavailable = True
                 logger.warning(
                     "audit trace not writable for tool '%s'; executing "
                     "without an audit record "
                     "(audit_policy='best_effort')",
                     name,
                 )
+        audit_preflight_done = self.tracer is not None
         reservation = None
         if self.budget is not None and self.estimated_cost_usd > 0:
             try:
@@ -432,21 +693,22 @@ class Harness:
 
         try:
             result = await self.runner.execute(
-                name, arguments, pre_execute_callback=renew_reservation
+                name, arguments, pre_execute_callback=renew_reservation,
+                _audit_preflight_done=audit_preflight_done,
+                _audit_unavailable=audit_unavailable,
             )
         except AuditWriteError as err:
             # Execution completed but its audit record failed to
             # write: the spend happened, so the commit stands —
             # refunding would un-spend real money (#61). Surface
             # the audit failure either way.
-            if self.budget is not None and reservation is not None:
-                if err.result is not None and err.result.success:
-                    self.budget.reconcile(
-                        reservation, input_tokens=0, output_tokens=0,
-                        cost_usd=self.estimated_cost_usd,
-                    )
-                else:
-                    self.budget.refund(reservation)
+            self._settle_reservation(
+                reservation,
+                executed=bool(
+                    err.result is not None and err.result.executed
+                ),
+                success=bool(err.result is not None and err.result.success),
+            )
             raise
         except ApprovalRejectedError as err:
             if self.budget is not None:
@@ -462,21 +724,62 @@ class Harness:
                 self.budget.refund(reservation)
             raise
         if not result.success:
-            if self.budget is not None:
-                self.budget.refund(reservation)
+            self._settle_reservation(
+                reservation, executed=result.executed, success=False
+            )
             raise GovernanceDenied(
                 result.error or "denied",
                 kind=result.reason_code or DenialReason.EXECUTION_ERROR,
                 tool=name,
                 arguments=arguments,
                 trace_id=self.tracer.trace_id if self.tracer else None,
+                executed=result.executed,
             )
-        if self.budget is not None and reservation is not None:
-            self.budget.reconcile(
-                reservation, input_tokens=0, output_tokens=0,
-                cost_usd=self.estimated_cost_usd,
-            )
+        self._settle_reservation(
+            reservation, executed=True, success=True
+        )
         return result.output
+
+    def _settle_reservation(
+        self, reservation: Any, *, executed: bool, success: bool
+    ) -> None:
+        """Reconcile/refund without ever losing the call's outcome.
+
+        A final-commit BudgetExceededError (actual spend crossed
+        the ceiling after execution) must not discard a result the
+        caller already paid for, nor mask an audit failure: totals
+        are committed by the tracker, the breach is logged, and
+        the next reserve denies.
+        """
+        if self.budget is None or reservation is None:
+            return
+        charge = success
+        try:
+            if charge:
+                self.budget.reconcile(
+                    reservation, input_tokens=0, output_tokens=0,
+                    cost_usd=self.estimated_cost_usd,
+                )
+            else:
+                self.budget.refund(reservation)
+        except BudgetExceededError:
+            # Atomic reconcile committed nothing and kept the hold;
+            # book the executed spend explicitly (record_usage
+            # commits then raises), release the hold, keep result.
+            try:
+                self.budget.record_usage(
+                    0, 0, cost_usd=self.estimated_cost_usd
+                )
+            except BudgetExceededError:
+                pass
+            self.budget.refund(reservation)
+            logger.warning(
+                "budget ceiling crossed by executed call; spend "
+                "committed, result stands, further reserves deny",
+                exc_info=True,
+            )
+        except Exception:
+            logger.exception("budget settlement failed")
 
     def wrap(
         self,
@@ -491,19 +794,30 @@ class Harness:
         original executes. ``requires_approval=True`` always pauses
         for a human, whatever the tool is named.
         """
-        tool_name = name or func.__name__
+        tool_name = name or getattr(func, "__name__", type(func).__name__)
         self.registry.register(func, name=tool_name)
         self._warn_rule_argument_typos(tool_name)
         if requires_approval:
             self._approval_required_tools.add(tool_name)
         signature = inspect.signature(func)
 
+        var_keyword = next(
+            (p.name for p in signature.parameters.values()
+             if p.kind is inspect.Parameter.VAR_KEYWORD),
+            None,
+        )
+
         def bind(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
             bound = signature.bind_partial(*args, **kwargs)
             bound.apply_defaults()
-            return dict(bound.arguments)
+            arguments = dict(bound.arguments)
+            if var_keyword is not None:
+                # **kwargs expand to top-level governed arguments,
+                # not a nested dict under the parameter name.
+                arguments.update(arguments.pop(var_keyword, {}) or {})
+            return arguments
 
-        if inspect.iscoroutinefunction(func):
+        if is_async_callable(func):
             @functools.wraps(func)
             async def async_governed(*args: Any, **kwargs: Any) -> Any:
                 return await self.call(tool_name, bind(args, kwargs))

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
+from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -17,24 +19,128 @@ if TYPE_CHECKING:
     from airframe.governance.approval import ApprovalDecision
 
 
-def _argument_value_strings(value: Any, out: set[str]) -> None:
-    """Collect string forms of argument values, recursively (#59)."""
+def safe_str(value: Any) -> str:
+    """``str(value)`` that cannot crash on a huge int (#70 r3).
+
+    ``str(10**5000)`` raises ValueError (int max digits); agent-
+    controlled amounts must never crash rendering paths.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value.bit_length() > 4096:
+            return f"<int with {value.bit_length()} bits>"
+        return str(value)
+    try:
+        return str(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
+
+
+def _json_safe(value: Any, _depth: int = 0) -> Any:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value.bit_length() <= 4096 else safe_str(value)
+    if _depth > 8:
+        return safe_str(value)
     if isinstance(value, dict):
+        return {str(k): _json_safe(v, _depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v, _depth + 1) for v in value]
+    if isinstance(value, (str, float, bool)) or value is None:
+        return value
+    return safe_str(value)
+
+
+def safe_json_dumps(value: Any) -> str:
+    """JSON rendering that survives huge ints / odd objects."""
+    return json.dumps(_json_safe(value), default=safe_str, sort_keys=True)
+
+
+def _argument_values(value: Any, out: list[Any], seen: set[int]) -> None:
+    """Collect argument values recursively, cycle-guarded (#59)."""
+    if id(value) in seen:
+        return
+    if isinstance(value, dict):
+        seen.add(id(value))
         for item in value.values():
-            _argument_value_strings(item, out)
-    elif isinstance(value, (list, tuple, set)):
+            _argument_values(item, out, seen)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        seen.add(id(value))
         for item in value:
-            _argument_value_strings(item, out)
+            _argument_values(item, out, seen)
     elif hasattr(value, "model_dump"):
-        _argument_value_strings(value.model_dump(), out)
+        seen.add(id(value))
+        try:
+            _argument_values(value.model_dump(), out, seen)
+        except Exception:
+            out.append(value)
     elif isinstance(value, bool) or value is None:
         return
     else:
-        text = str(value)
-        # Short/common tokens ("a", "1", "red") would mangle reasons;
-        # values that can identify or leak are longer than that.
-        if len(text) >= 4:
-            out.add(text)
+        out.append(value)
+
+
+def _redaction_variants(value: Any) -> list[tuple[str, bool]]:
+    """(variant, whole_token_only) forms a value may leak in (#70).
+
+    Exact substring is not enough: reasons render values derived —
+    upper/lower-cased, comma-grouped (``12,345``), decimalised
+    (``12345.00``), masked to last-4 (``****1111``), or truncated
+    to a name prefix (``Alex`` for ``Alexander``). Short values
+    (a 3-digit PIN) redact as whole tokens only, so they do not
+    mangle unrelated substrings; single characters / tiny numbers
+    are too ubiquitous to redact meaningfully and are skipped.
+    """
+    text = safe_str(value).strip()
+    if len(text) < 2:
+        return []
+    variants: list[tuple[str, bool]] = [(text, len(text) < 4)]
+    # Numeric renderings.
+    numeric: Decimal | None = None
+    if isinstance(value, bool):
+        numeric = None
+    elif isinstance(value, (int, float, Decimal)):
+        try:
+            numeric = Decimal(str(value))
+        except InvalidOperation:
+            numeric = None
+    elif isinstance(value, str):
+        try:
+            numeric = Decimal(text.replace(",", ""))
+        except InvalidOperation:
+            numeric = None
+    if numeric is not None and numeric.is_finite():
+        if abs(numeric) < 10 and numeric == int(numeric):
+            return []  # 0-9: everywhere in reasons, not identifying
+        plain = format(numeric.normalize(), "f") if numeric else "0"
+        variants.append((plain, len(plain) < 4))
+        int_part, _, frac = plain.partition(".")
+        grouped = f"{int(int_part):,}" if int_part.lstrip("-").isdigit() else int_part
+        if grouped != int_part:
+            variants.append((grouped + (f".{frac}" if frac else ""), False))
+            variants.append((grouped, False))
+        if not frac:
+            variants.append((f"{plain}.0", False))
+            variants.append((f"{plain}.00", False))
+            if grouped != int_part:
+                variants.append((f"{grouped}.00", False))
+    # Partial leaks of long identifiers / names: last-4, first-4,
+    # and name prefixes, as whole tokens.
+    compact = re.sub(r"[^A-Za-z0-9]", "", text)
+    if len(compact) >= 8:
+        variants.append((compact[-4:], True))
+        variants.append((compact[:4], True))
+        if len(compact) >= 10:
+            variants.append((compact[-6:], True))
+    if text.isalpha() and len(text) >= 7:
+        variants.append((text[:4], True))
+    # De-duplicate, longest first.
+    seen: set[str] = set()
+    unique: list[tuple[str, bool]] = []
+    for variant, token_only in sorted(variants, key=lambda v: -len(v[0])):
+        key = variant.lower()
+        if variant and key not in seen:
+            seen.add(key)
+            unique.append((variant, token_only))
+    return unique
 
 
 def redact_argument_values(
@@ -44,15 +150,31 @@ def redact_argument_values(
 
     Reasons land in persisted traces and adapter denial strings, so
     they may carry tool names, reason codes and thresholds — never
-    customer ids, amounts or other argument values. Callers still
-    get ``GovernanceDenied.arguments`` programmatically.
+    customer ids, amounts or other argument values, including
+    derived renderings (case variants, grouped/decimal numbers,
+    masked last-4, name prefixes, short PINs as whole tokens).
+    Callers still get ``GovernanceDenied.arguments``
+    programmatically. Best-effort: a value transformed beyond
+    recognition (hashed, paraphrased) cannot be caught here.
     """
     if not text or not arguments:
         return text
-    values: set[str] = set()
-    _argument_value_strings(arguments, values)
-    for value in sorted(values, key=len, reverse=True):
-        text = text.replace(value, "[redacted]")
+    values: list[Any] = []
+    _argument_values(arguments, values, set())
+    variants: list[tuple[str, bool]] = []
+    for value in values:
+        variants.extend(_redaction_variants(value))
+    for variant, token_only in sorted(variants, key=lambda v: -len(v[0])):
+        if token_only:
+            text = re.sub(
+                r"(?<![A-Za-z0-9])" + re.escape(variant) + r"(?![A-Za-z0-9])",
+                "[redacted]", text, flags=re.IGNORECASE,
+            )
+        else:
+            text = re.sub(
+                re.escape(variant), "[redacted]", text,
+                flags=re.IGNORECASE,
+            )
     # Pydantic renders floats as 9000.0 where the caller passed 9000.
     return re.sub(r"\[redacted\]\.0\b", "[redacted]", text)
 
@@ -111,6 +233,19 @@ def validate_str_collection(
     return items
 
 
+def _copy_arguments(
+    arguments: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Deep-copy call arguments so later mutation cannot rewrite a
+    denial/request already handed out; fall back to shallow."""
+    if not arguments:
+        return {}
+    try:
+        return copy.deepcopy(dict(arguments))
+    except Exception:
+        return dict(arguments)
+
+
 class GovernanceError(RuntimeError):
     """Base exception for agent governance and circuit breaker violations."""
     pass
@@ -139,6 +274,7 @@ class DenialReason(str, Enum):
     TOOL_NOT_FOUND = "tool_not_found"
     VALIDATION_ERROR = "validation_error"
     EXECUTION_ERROR = "execution_error"
+    STALL_DETECTED = "stall_detected"
     AUDIT_WRITE_FAILED = "audit_write_failed"
 
 
@@ -176,8 +312,8 @@ class ApprovalRequest(str):
     def __new__(
         cls, tool: str, arguments: dict[str, Any] | None = None
     ) -> "ApprovalRequest":
-        args = dict(arguments or {})
-        obj = super().__new__(cls, f"{tool} {json.dumps(args, default=str)}")
+        args = _copy_arguments(arguments)
+        obj = super().__new__(cls, f"{tool} {safe_json_dumps(args)}")
         obj.tool = tool
         obj.arguments = args
         return obj
@@ -185,6 +321,20 @@ class ApprovalRequest(str):
     @property
     def tool_name(self) -> str:
         return self.tool
+
+    # copy/deepcopy/pickle: the str-subclass default reduce calls
+    # __new__(cls, <rendered text>) and corrupts the string value
+    # (appends " {}"); reconstruct from (tool, arguments) instead.
+    def __reduce__(self) -> tuple[Any, tuple[str, dict[str, Any]]]:
+        return (ApprovalRequest, (self.tool, copy.deepcopy(self.arguments)))
+
+    def __copy__(self) -> "ApprovalRequest":
+        return ApprovalRequest(self.tool, copy.deepcopy(self.arguments))
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "ApprovalRequest":
+        return ApprovalRequest(
+            self.tool, copy.deepcopy(self.arguments, memo)
+        )
 
 
 class AuditWriteError(GovernanceError):
@@ -209,8 +359,23 @@ class BudgetExceededError(GovernanceError):
 
 
 class StallDetectedError(GovernanceError):
-    """Raised when an agent is caught in an infinite loop or repetitive failure pattern."""
-    pass
+    """Raised when an agent is caught in an infinite loop or repetitive failure pattern.
+
+    ``executed`` records whether the tool that tripped the detector
+    had already run (charge-then-timeout) so adapters can render
+    EXECUTED instead of a plain refusal inviting a blind retry.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        executed: bool = False,
+        tool_name: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.executed = executed
+        self.tool_name = tool_name
 
 
 class ApprovalRejectedError(GovernanceError):
@@ -233,6 +398,40 @@ class ApprovalRejectedError(GovernanceError):
         self.decision = decision
         self.reason_code = reason_code
         self.tool = tool
-        self.arguments = dict(arguments or {})
+        self.arguments = _copy_arguments(arguments)
 
 
+
+
+class GovernanceDenied(GovernanceError):
+    """A governed call was denied (``executed=True``: it ran and failed).
+
+    Structured: ``kind``/``reason_code`` (a :class:`DenialReason`),
+    ``reason``, ``trace_id``, ``tool`` and ``arguments`` — never
+    string-match the message.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        reason_code: DenialReason | None = None,
+        tool: str | None = None,
+        arguments: dict[str, Any] | None = None,
+        *,
+        kind: DenialReason | None = None,
+        trace_id: str | None = None,
+        executed: bool = False,
+    ) -> None:
+        super().__init__(message)
+        # One denial type: kind (alias reason_code), reason, trace_id.
+        # Generic DENIED when unspecified — defaulting to
+        # APPROVAL_REJECTED mislabels every other denial (#61).
+        self.kind = kind or reason_code or DenialReason.DENIED
+        self.reason_code = self.kind
+        self.reason = message
+        self.trace_id = trace_id
+        self.tool = tool
+        self.arguments = _copy_arguments(arguments)
+        # True when the tool ran and failed: not a pre-execution
+        # denial, whatever the kind says.
+        self.executed = executed

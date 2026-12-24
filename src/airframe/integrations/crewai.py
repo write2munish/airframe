@@ -25,13 +25,17 @@ from airframe.governance import (
     AuditWriteError,
     BudgetTracker,
     HumanApprovalGate,
+    StallDetectedError,
 )
 from airframe.harness import (
     GovernanceDenied,
     Harness,
     denial_text,
+    model_argument_names,
     resolve_adapter_trace,
     run_sync,
+    schema_argument_names,
+    warn_ignored_adapter_kwargs,
 )
 from airframe.telemetry import AirframeTracer
 
@@ -75,9 +79,22 @@ def govern_tools(
             trace=resolve_adapter_trace(trace, tracer),
             audit_policy=audit_policy,
         )
+    else:
+        warn_ignored_adapter_kwargs(
+            harness, allowed_tools=allowed_tools,
+            approval_callback=approval_callback, budget=budget,
+            estimated_cost_usd=estimated_cost_usd,
+            approval_gate=approval_gate, tracer=tracer, trace=trace,
+            audit_policy=audit_policy,
+        )
     gov = harness
     for tool in tools:
         gov.registry.register(tool._run, name=tool.name)
+        known = model_argument_names(
+            getattr(tool, "args_schema", None)
+        ) or schema_argument_names(getattr(tool, "args_schema", None))
+        if known is not None:
+            gov._warn_rule_argument_typos(tool.name, known[0], known[1])
 
     def make_governed(tool: Any) -> Any:
         class GovernedTool(BaseTool):
@@ -85,14 +102,17 @@ def govern_tools(
             description: str = tool.description
             args_schema: Any = tool.args_schema
 
-            def _run(self, **kwargs: Any) -> Any:
-                async def _call() -> Any:
-                    try:
-                        return await gov.call(tool.name, kwargs)
-                    except (GovernanceDenied, AuditWriteError) as err:
-                        return denial_text(err)
+            async def _arun(self, **kwargs: Any) -> Any:
+                # Async path: never blocks the event loop.
+                try:
+                    return await gov.call(tool.name, kwargs)
+                except (GovernanceDenied, AuditWriteError, StallDetectedError) as err:
+                    return denial_text(err)
 
-                return run_sync(_call)
+            def _run(self, **kwargs: Any) -> Any:
+                # Sync CrewAI entry point; blocks its caller by
+                # contract — prefer _arun in async code.
+                return run_sync(lambda: self._arun(**kwargs))
 
         return GovernedTool()
 

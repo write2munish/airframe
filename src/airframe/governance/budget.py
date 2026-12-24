@@ -4,17 +4,106 @@ from __future__ import annotations
 
 import logging
 import math
+import numbers
 import threading
 import time
 import uuid
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Callable
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, Callable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from airframe.governance.errors import BudgetExceededError, StallDetectedError
 
 logger = logging.getLogger(__name__)
+
+
+def _finite(value: float) -> bool:
+    """math.isfinite that survives huge ints (OverflowError)."""
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+# A single token amount/cap beyond int64 range is a caller bug (or an
+# agent-supplied absurdity), not a budget: rejecting it up front keeps
+# every later comparison/format safe from OverflowError and the int
+# string-conversion digit limit (#70).
+_MAX_TOKEN_AMOUNT = 2**63 - 1
+
+
+def _validate_token_amount(value: Any, field: str) -> int:
+    """Strict token count: a real int (never bool/str/float), in range.
+
+    Every invalid shape raises ``ValueError`` — never a raw
+    ``TypeError``/``OverflowError`` from a comparison or conversion
+    deep inside the tracker (#70).
+    """
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(
+            f"{field} must be an integer token count, "
+            f"got {type(value).__name__}"
+        )
+    amount = int(value)
+    if amount < 0 or amount > _MAX_TOKEN_AMOUNT:
+        raise ValueError(
+            f"{field} must be between 0 and {_MAX_TOKEN_AMOUNT}"
+        )
+    return amount
+
+
+def _validate_money_amount(value: Any, field: str) -> float:
+    """Strict USD amount: int/float/Decimal/Fraction, finite, >= 0.
+
+    Bool and numeric strings are rejected (a ``"1.00"`` cap silently
+    coerced — or crashing a later comparison — is a config bug), and
+    a finite magnitude too large for float (``10**400``) raises
+    ``ValueError`` instead of a raw ``OverflowError`` (#70).
+    """
+    if isinstance(value, bool) or not isinstance(
+        value, (numbers.Real, Decimal)
+    ):
+        raise ValueError(
+            f"{field} must be a number, got {type(value).__name__}"
+        )
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{field} must be finite and >= 0")
+    elif not _finite(value):  # type: ignore[arg-type]
+        raise ValueError(f"{field} must be finite and >= 0")
+    if value < 0:
+        raise ValueError(f"{field} must be finite and >= 0")
+    try:
+        return float(value)
+    except OverflowError:
+        raise ValueError(
+            f"{field} is too large to represent as a USD amount"
+        ) from None
+
+
+def _validate_ttl(value: Any, field: str) -> float:
+    """Strict TTL seconds: numeric (never bool/str), finite, > 0."""
+    if isinstance(value, bool) or not isinstance(
+        value, (numbers.Real, Decimal)
+    ):
+        raise ValueError(
+            f"{field} must be a number of seconds or None, "
+            f"got {type(value).__name__}"
+        )
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{field} must be positive or None")
+    elif not _finite(value):  # type: ignore[arg-type]
+        raise ValueError(f"{field} must be positive or None")
+    if value <= 0:
+        raise ValueError(f"{field} must be positive or None")
+    try:
+        return float(value)
+    except OverflowError:
+        raise ValueError(f"{field} is too large") from None
+
 
 if TYPE_CHECKING:
     from airframe.telemetry import AirframeTracer
@@ -23,7 +112,9 @@ if TYPE_CHECKING:
 class Budget(BaseModel):
     """Enforced budget ceilings for BudgetTracker (tokens and/or USD)."""
 
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+    # extra="forbid": a typo'd cap (max_cost=...) must raise, not
+    # silently drop the ceiling.
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
     max_tokens: int = Field(default=150_000, description="Maximum total tokens allowed before halting.")
     max_cost_usd: float | None = Field(
@@ -32,6 +123,20 @@ class Budget(BaseModel):
         description="Maximum spend ceiling in USD.",
     )
 
+    # Pydantic would happily coerce Budget(max_tokens="100") / True->1;
+    # a cap is policy, so its type is validated strictly (#70) with
+    # the same rules BudgetTracker's scalar arguments get.
+    @field_validator("max_tokens", mode="before")
+    @classmethod
+    def _validate_max_tokens(cls, value: Any) -> int:
+        return _validate_token_amount(value, "max_tokens")
+
+    @field_validator("max_cost_usd", mode="before")
+    @classmethod
+    def _validate_max_cost_usd(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        return _validate_money_amount(value, "max_cost_usd")
 
 
 @dataclass(frozen=True)
@@ -43,6 +148,33 @@ class BudgetReservation:
     cost_usd: float = 0.0
     label: str = ""
     expires_at: float | None = None  # monotonic clock; None = never expires
+
+    def __post_init__(self) -> None:
+        # A hand-built/forged reservation must not corrupt the
+        # tracker's reserved totals when it is renewed/reconciled.
+        if not isinstance(self.reservation_id, str) or not self.reservation_id:
+            raise ValueError("reservation_id must be a non-empty string")
+        object.__setattr__(
+            self, "tokens", _validate_token_amount(self.tokens, "tokens")
+        )
+        object.__setattr__(
+            self, "cost_usd", _validate_money_amount(self.cost_usd, "cost_usd")
+        )
+        if not isinstance(self.label, str):
+            raise ValueError("label must be a string")
+        if self.expires_at is not None:
+            expires = self.expires_at
+            if isinstance(expires, bool) or not isinstance(
+                expires, (numbers.Real, Decimal)
+            ):
+                raise ValueError("expires_at must be a number or None")
+            try:
+                expires_float = float(expires)
+            except OverflowError:
+                raise ValueError("expires_at is too large") from None
+            if not math.isfinite(expires_float):
+                raise ValueError("expires_at must be finite or None")
+            object.__setattr__(self, "expires_at", expires_float)
 
 
 class BudgetTracker:
@@ -62,23 +194,58 @@ class BudgetTracker:
         this window expire and release back to the budget (lazy sweep on the
         next reserve/check; no background thread). ``None`` disables expiry.
         A hung call or dead process therefore cannot lock budget forever.
+
+        Caps come from ``budget`` XOR the scalar ``max_tokens`` /
+        ``max_cost_usd`` arguments: passing both used to silently drop
+        the scalars, so it now raises. Cap types are strict (bool/str
+        caps raise ``ValueError``; a NaN ceiling would compare False
+        against every spend and silently uncap the budget).
         """
-        if reservation_ttl_seconds is not None and (
-            not math.isfinite(reservation_ttl_seconds)
-            or reservation_ttl_seconds <= 0
+        if budget is not None and not isinstance(budget, Budget):
+            raise ValueError(
+                f"budget must be a Budget or None, got {type(budget).__name__}"
+            )
+        if budget is not None and (
+            max_tokens is not None or max_cost_usd is not None
         ):
-            raise ValueError("reservation_ttl_seconds must be positive or None")
-        self.max_tokens: int | None = budget.max_tokens if budget else max_tokens
-        self.max_cost_usd: float | None = budget.max_cost_usd if budget else max_cost_usd
-        # A NaN ceiling compares False against every spend and would
-        # silently uncap the budget; reject non-finite/negative caps.
-        if self.max_tokens is not None and self.max_tokens < 0:
-            raise ValueError("max_tokens must be >= 0 or None")
-        if self.max_cost_usd is not None and (
-            not math.isfinite(self.max_cost_usd) or self.max_cost_usd < 0
+            raise ValueError(
+                "pass caps via budget= or max_tokens=/max_cost_usd=, "
+                "not both (the scalar caps would be silently dropped)"
+            )
+        if budget is not None:
+            # Re-validate: Budget fields are mutable after construction.
+            self.max_tokens: int | None = _validate_token_amount(
+                budget.max_tokens, "max_tokens"
+            )
+            self.max_cost_usd: float | None = (
+                None
+                if budget.max_cost_usd is None
+                else _validate_money_amount(budget.max_cost_usd, "max_cost_usd")
+            )
+        else:
+            self.max_tokens = (
+                None
+                if max_tokens is None
+                else _validate_token_amount(max_tokens, "max_tokens")
+            )
+            self.max_cost_usd = (
+                None
+                if max_cost_usd is None
+                else _validate_money_amount(max_cost_usd, "max_cost_usd")
+            )
+        self.reservation_ttl_seconds = (
+            None
+            if reservation_ttl_seconds is None
+            else _validate_ttl(
+                reservation_ttl_seconds, "reservation_ttl_seconds"
+            )
+        )
+        if on_reservation_expired is not None and not callable(
+            on_reservation_expired
         ):
-            raise ValueError("max_cost_usd must be finite and >= 0, or None")
-        self.reservation_ttl_seconds = reservation_ttl_seconds
+            raise ValueError("on_reservation_expired must be callable or None")
+        if not callable(_clock):
+            raise ValueError("_clock must be callable")
         self.tracer = tracer
         self.on_reservation_expired = on_reservation_expired
         self._clock = _clock
@@ -214,15 +381,22 @@ class BudgetTracker:
         hold only. Expired holds are swept first, so budget locked by a
         hung call is reclaimed before the headroom check.
         """
-        if ttl_seconds is not None and (
-            not math.isfinite(ttl_seconds) or ttl_seconds <= 0
-        ):
-            raise ValueError("ttl_seconds must be positive")
-        if estimated_tokens < 0 or not math.isfinite(estimated_cost_usd) or estimated_cost_usd < 0:
-            raise ValueError("estimated tokens/cost must be finite and >= 0")
-        est_tokens = int(estimated_tokens)
-        est_cost = float(estimated_cost_usd)
-        ttl = ttl_seconds if ttl_seconds is not None else self.reservation_ttl_seconds
+        # Validate before any mutation (incl. the expiry sweep):
+        # bool/str/huge estimates raise ValueError, never raw
+        # TypeError/OverflowError from a comparison (#70).
+        est_tokens = _validate_token_amount(
+            estimated_tokens, "estimated_tokens"
+        )
+        est_cost = _validate_money_amount(
+            estimated_cost_usd, "estimated_cost_usd"
+        )
+        if not isinstance(label, str):
+            raise ValueError("label must be a string")
+        ttl = (
+            _validate_ttl(ttl_seconds, "ttl_seconds")
+            if ttl_seconds is not None
+            else self.reservation_ttl_seconds
+        )
 
         expired: list[BudgetReservation] = []
         try:
@@ -242,6 +416,12 @@ class BudgetTracker:
                         f"Cost budget exceeded on pre-flight reserve: ${projected_cost:.4f} "
                         f"(committed=${self.total_cost_usd:.4f}, reserved=${self.reserved_cost_usd:.4f}, "
                         f"requested=${est_cost:.4f}) > ${self.max_cost_usd:.4f} ceiling."
+                    )
+                if not math.isfinite(projected_cost):
+                    # Uncapped, but finite inputs summed past float
+                    # range: never let reserved totals go inf.
+                    raise ValueError(
+                        "estimated_cost_usd would overflow the reserved total"
                     )
 
                 reservation = BudgetReservation(
@@ -279,19 +459,34 @@ class BudgetTracker:
         for a reservation that is not in flight (already refunded or
         reconciled before expiry).
         """
-        if ttl_seconds is not None and (
-            not math.isfinite(ttl_seconds) or ttl_seconds <= 0
-        ):
-            raise ValueError("ttl_seconds must be positive")
-        ttl = ttl_seconds if ttl_seconds is not None else self.reservation_ttl_seconds
+        if not isinstance(reservation, BudgetReservation):
+            raise ValueError(
+                "reservation must be a BudgetReservation, "
+                f"got {type(reservation).__name__}"
+            )
+        # Re-validate the hold's amounts: a forged reservation
+        # (object.__setattr__ past the frozen dataclass) must not
+        # re-reserve a bool/str/huge amount.
+        hold_tokens = _validate_token_amount(reservation.tokens, "tokens")
+        hold_cost = _validate_money_amount(reservation.cost_usd, "cost_usd")
+        ttl = (
+            _validate_ttl(ttl_seconds, "ttl_seconds")
+            if ttl_seconds is not None
+            else self.reservation_ttl_seconds
+        )
         expired: list[BudgetReservation] = []
         try:
             with self._lock:
                 expired = self._sweep_expired_locked()
                 now = self._clock()
-                if reservation.reservation_id in self._active_reservations:
+                active = self._active_reservations.get(
+                    reservation.reservation_id
+                )
+                if active is not None:
+                    # Extend the stored hold, not the caller's copy:
+                    # its amounts are what reserved totals reflect.
                     renewed = replace(
-                        reservation,
+                        active,
                         expires_at=(now + ttl) if ttl is not None else None,
                     )
                     self._active_reservations[reservation.reservation_id] = renewed
@@ -300,7 +495,7 @@ class BudgetTracker:
                     raise ValueError("reservation is not active; cannot renew")
                 # Expired and swept: re-reserve the same amount or deny.
                 projected_tokens = (
-                    self.total_tokens + self.reserved_tokens + reservation.tokens
+                    self.total_tokens + self.reserved_tokens + hold_tokens
                 )
                 if self.max_tokens is not None and projected_tokens > self.max_tokens:
                     raise BudgetExceededError(
@@ -308,7 +503,7 @@ class BudgetTracker:
                         f"{projected_tokens} > {self.max_tokens} ceiling."
                     )
                 projected_cost = (
-                    self.total_cost_usd + self.reserved_cost_usd + reservation.cost_usd
+                    self.total_cost_usd + self.reserved_cost_usd + hold_cost
                 )
                 if (
                     self.max_cost_usd is not None
@@ -318,13 +513,19 @@ class BudgetTracker:
                         f"Cost budget exceeded on reservation renew: "
                         f"${projected_cost:.4f} > ${self.max_cost_usd:.4f} ceiling."
                     )
+                if not math.isfinite(projected_cost):
+                    raise ValueError(
+                        "reservation cost would overflow the reserved total"
+                    )
                 renewed = replace(
                     reservation,
+                    tokens=hold_tokens,
+                    cost_usd=hold_cost,
                     expires_at=(now + ttl) if ttl is not None else None,
                 )
                 self._active_reservations[reservation.reservation_id] = renewed
-                self.reserved_tokens += reservation.tokens
-                self.reserved_cost_usd += reservation.cost_usd
+                self.reserved_tokens += hold_tokens
+                self.reserved_cost_usd += hold_cost
                 return renewed
         finally:
             self._emit_expired(expired)
@@ -341,34 +542,73 @@ class BudgetTracker:
             self.reserved_cost_usd = 0.0
         return True
 
-    def _commit_and_check_locked(
+    def _check_effective_ceiling_locked(
         self,
-        input_tokens: int,
-        output_tokens: int,
-        cost_usd: float = 0.0,
+        effective_tokens: int,
+        effective_cost_usd: float,
+        *,
+        context: str,
+        committed_tokens: int,
+        reserved_tokens: int,
+        committed_cost_usd: float,
+        reserved_cost_usd: float,
     ) -> None:
-        """Commit actual usage while holding self._lock and validate budget ceilings."""
-        if input_tokens < 0 or output_tokens < 0 or not math.isfinite(cost_usd) or cost_usd < 0:
-            raise ValueError("usage tokens/cost must be finite and >= 0")
+        """Raise if committed+reserved would cross a ceiling (#70).
+
+        Ceilings bind the *effective* total: in-flight holds are
+        already promised budget, so usage that only fits by ignoring
+        them is an overspend, not headroom.
+        """
+        if self.max_tokens is not None and effective_tokens > self.max_tokens:
+            raise BudgetExceededError(
+                f"Token budget exceeded on {context}: {effective_tokens} "
+                f"(committed={committed_tokens}, "
+                f"reserved={reserved_tokens}) > {self.max_tokens} ceiling."
+            )
+        if (
+            self.max_cost_usd is not None
+            and effective_cost_usd > self.max_cost_usd + 1e-12
+        ):
+            raise BudgetExceededError(
+                f"Cost budget exceeded on {context}: "
+                f"${effective_cost_usd:.4f} "
+                f"(committed=${committed_cost_usd:.4f}, "
+                f"reserved=${reserved_cost_usd:.4f}) "
+                f"> ${self.max_cost_usd:.4f} ceiling."
+            )
+
+    @staticmethod
+    def _validate_usage(
+        input_tokens: int, output_tokens: int, cost_usd: float
+    ) -> tuple[int, int, float]:
+        """Validate actual usage before any mutation (#70).
+
+        Invalid usage (bool/str/huge/non-finite/negative) raises
+        ``ValueError`` and must leave totals and holds untouched.
+        """
+        return (
+            _validate_token_amount(input_tokens, "input_tokens"),
+            _validate_token_amount(output_tokens, "output_tokens"),
+            _validate_money_amount(cost_usd, "cost_usd"),
+        )
+
+    def _commit_locked(
+        self, input_tokens: int, output_tokens: int, cost_usd: float
+    ) -> None:
         self.total_input_tokens += input_tokens
         self.total_output_tokens += output_tokens
         self.total_tokens += input_tokens + output_tokens
         self.total_cost_usd += cost_usd
 
-        if self.max_tokens is not None and self.total_tokens > self.max_tokens:
-            raise BudgetExceededError(
-                f"Token budget exceeded: {self.total_tokens} > {self.max_tokens} ceiling."
-            )
-
-        if self.max_cost_usd is not None and self.total_cost_usd > self.max_cost_usd + 1e-12:
-            raise BudgetExceededError(
-                f"Cost budget exceeded: ${self.total_cost_usd:.4f} > ${self.max_cost_usd:.4f} ceiling."
-            )
-
     def release(self, reservation: BudgetReservation | None) -> bool:
         """Release an unspent pre-flight reservation back to available budget (idempotent)."""
         if reservation is None:
             return False
+        if not isinstance(reservation, BudgetReservation):
+            raise ValueError(
+                "reservation must be a BudgetReservation or None, "
+                f"got {type(reservation).__name__}"
+            )
         with self._lock:
             expired = self._sweep_expired_locked()
             released = self._pop_reservation_locked(reservation)
@@ -388,23 +628,73 @@ class BudgetTracker:
         output_tokens: int,
         cost_usd: float = 0.0,
     ) -> None:
-        """Release reservation, commit actual consumption, and verify hard ceilings.
+        """Atomically settle a reservation against actual consumption.
 
-        Safe after expiry: if the hold already expired and was swept, the
-        pop is a no-op and only actual consumption is committed — the
-        budget is never credited twice.
+        The hold is popped and the actuals committed only if the
+        resulting effective total (new committed + *other* active
+        holds) fits the ceilings. A failed reconcile — invalid usage
+        (``ValueError``) or ceiling exceeded
+        (``BudgetExceededError``) — mutates nothing: totals are
+        unchanged and the hold stays active, so the caller can retry
+        the same reconcile once other holds release/expire instead of
+        double-committing or losing the hold (#70).
+
+        Safe after expiry: if the hold already expired and was swept,
+        only actual consumption is committed — the budget is never
+        credited twice. (If that late actual no longer fits, nothing
+        is committed either; use ``record_usage`` to book spend that
+        must be recorded even past the ceiling.)
         """
+        if reservation is not None and not isinstance(
+            reservation, BudgetReservation
+        ):
+            raise ValueError(
+                "reservation must be a BudgetReservation or None, "
+                f"got {type(reservation).__name__}"
+            )
+        # Validate before the sweep/pop: invalid usage keeps the hold.
+        in_tokens, out_tokens, cost = self._validate_usage(
+            input_tokens, output_tokens, cost_usd
+        )
         expired: list[BudgetReservation] = []
         try:
             with self._lock:
                 expired = self._sweep_expired_locked()
+                active = (
+                    self._active_reservations.get(reservation.reservation_id)
+                    if reservation is not None
+                    else None
+                )
+                # This hold is being settled, so it no longer counts
+                # as reserved; every other hold still does.
+                other_reserved_tokens = self.reserved_tokens - (
+                    active.tokens if active is not None else 0
+                )
+                other_reserved_cost = self.reserved_cost_usd - (
+                    active.cost_usd if active is not None else 0.0
+                )
+                new_committed_tokens = (
+                    self.total_tokens + in_tokens + out_tokens
+                )
+                new_committed_cost = self.total_cost_usd + cost
+                if not math.isfinite(new_committed_cost):
+                    raise ValueError(
+                        "cost_usd would overflow the committed total"
+                    )
+                # Check BEFORE popping/committing: on raise the hold
+                # and totals are exactly as they were.
+                self._check_effective_ceiling_locked(
+                    new_committed_tokens + other_reserved_tokens,
+                    new_committed_cost + other_reserved_cost,
+                    context="reconcile",
+                    committed_tokens=new_committed_tokens,
+                    reserved_tokens=other_reserved_tokens,
+                    committed_cost_usd=new_committed_cost,
+                    reserved_cost_usd=other_reserved_cost,
+                )
                 if reservation is not None:
                     self._pop_reservation_locked(reservation)
-                self._commit_and_check_locked(
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    cost_usd=cost_usd,
-                )
+                self._commit_locked(in_tokens, out_tokens, cost)
         finally:
             self._emit_expired(expired)
 
@@ -414,27 +704,63 @@ class BudgetTracker:
         output_tokens: int,
         cost_usd: float = 0.0,
     ) -> None:
-        """Record token consumption and check against budget ceilings."""
+        """Record unreserved consumption, respecting active holds.
+
+        The ceiling check is committed + reserved + new usage: usage
+        that only fits by ignoring in-flight reservations raises
+        ``BudgetExceededError`` instead of silently overspending
+        against budget already promised to those holds (#70).
+
+        Semantics on raise (unchanged from the original
+        commit-then-check): the actual usage *stays committed* —
+        the spend happened, and un-recording it would make the books
+        lie and free budget that is already gone. Reservations are
+        untouched. Invalid usage (``ValueError``) commits nothing.
+        """
+        in_tokens, out_tokens, cost = self._validate_usage(
+            input_tokens, output_tokens, cost_usd
+        )
         expired: list[BudgetReservation] = []
         try:
             with self._lock:
                 expired = self._sweep_expired_locked()
-                self._commit_and_check_locked(
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    cost_usd=cost_usd,
+                if not math.isfinite(self.total_cost_usd + cost):
+                    raise ValueError(
+                        "cost_usd would overflow the committed total"
+                    )
+                self._commit_locked(in_tokens, out_tokens, cost)
+                self._check_effective_ceiling_locked(
+                    self.total_tokens + self.reserved_tokens,
+                    self.total_cost_usd + self.reserved_cost_usd,
+                    context="record_usage",
+                    committed_tokens=self.total_tokens,
+                    reserved_tokens=self.reserved_tokens,
+                    committed_cost_usd=self.total_cost_usd,
+                    reserved_cost_usd=self.reserved_cost_usd,
                 )
         finally:
             self._emit_expired(expired)
 
-
 class StallDetector:
-    """Detects repetitive tool-call loops and consecutive recurring failure traps."""
+    """Detects repetitive tool-call loops and consecutive failure traps.
+
+    Trips on ``stall_threshold`` consecutive failures — same
+    signature, alternating tools, or varying arguments alike: an
+    agent failing every call is stalled however it shuffles the
+    calls. A success resets the streak.
+    """
 
     def __init__(self, stall_threshold: int = 3) -> None:
-        self.stall_threshold = stall_threshold
+        if (
+            isinstance(stall_threshold, bool)
+            or not isinstance(stall_threshold, numbers.Integral)
+            or stall_threshold < 1
+        ):
+            raise ValueError("stall_threshold must be an integer >= 1")
+        self.stall_threshold: int = int(stall_threshold)
         self._last_signature: str | None = None
-        self._consecutive_failures = 0
+        self._consecutive_failures: int = 0
+        self._same_signature_failures: int = 0
 
     def record_attempt(
         self,
@@ -447,20 +773,22 @@ class StallDetector:
 
         if success:
             self._consecutive_failures = 0
+            self._same_signature_failures = 0
             self._last_signature = None
             return
 
-        # Failure occurred
         if self._last_signature == normalized_sig:
-            self._consecutive_failures += 1
+            self._same_signature_failures += 1
         else:
             self._last_signature = normalized_sig
-            self._consecutive_failures = 1
+            self._same_signature_failures = 1
+        self._consecutive_failures += 1
 
         if self._consecutive_failures >= self.stall_threshold:
             raise StallDetectedError(
-                f"Agent stalled: Action '{normalized_sig}' failed {self._consecutive_failures} "
-                f"consecutive times without progress.\nLast error: {error_message or 'Unknown'}"
+                f"Agent stalled: {self._consecutive_failures} consecutive "
+                f"failures without progress (last action "
+                f"'{normalized_sig}', same-signature streak "
+                f"{self._same_signature_failures}).\n"
+                f"Last error: {error_message or 'Unknown'}"
             )
-
-

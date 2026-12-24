@@ -102,10 +102,13 @@ step-up thresholds, as do amount-like names (`refund_amount`,
 `grand_total`, `totalAmount`, `priceCents`, `transfer_value`,
 `payout`, `fee`, `amt`, currency-suffixed `refund_inr`).
 Metadata names are not amounts (`price_id`, `total_count`).
-Auto-detected minor units normalise to major units
-(`amount=5` beside `amount_cents=900` binds as 9); an explicitly
-named argument compares raw - set its threshold in its units
+Minor units compare raw, auto-detected or explicitly named -
+set thresholds/ceilings in the units the tool actually sends
 (`ApprovalRule(..., "amount_cents", gt=500_000)` for 5,000.00).
+Normalising minor units silently made cents-denominated
+thresholds 100x laxer, so it was reverted: `amount=5` beside
+`amount_cents=900` binds as 900 and may over-trigger approval,
+which fails closed.
 A payload nested too deep / too large to inspect fully fails
 closed (approval required; delegation ceilings deny) instead of
 treating a hidden amount as absent. `ApprovalRule` arguments may

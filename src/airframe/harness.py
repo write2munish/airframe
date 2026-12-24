@@ -34,7 +34,7 @@ import math
 import threading
 import warnings
 from dataclasses import dataclass, field, fields, is_dataclass
-from typing import Any, Callable, Literal, get_args, get_origin
+from typing import Any, Callable, Literal, ParamSpec, TypeVar, cast, get_args, get_origin, overload
 
 from pydantic import BaseModel
 
@@ -56,6 +56,7 @@ from airframe.governance.errors import (
     format_validation_error,
     redact_argument_values,
     safe_str,
+    validate_audit_policy,
     validate_str_collection,
 )
 from airframe.governance.errors import GovernanceDenied as GovernanceDenied
@@ -64,6 +65,9 @@ from airframe.tools import ToolRegistry, ToolRunner
 from airframe.tools.registry import is_async_callable
 
 logger = logging.getLogger("airframe")
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
 
 
 def denial_text(err: BaseException) -> str:
@@ -172,6 +176,8 @@ def warn_ignored_adapter_kwargs(
     used to drop the policy on the floor; the harness owns policy,
     so say so instead of pretending it applied (#70).
     """
+    if kwargs.get("audit_policy") is not None:
+        validate_audit_policy(kwargs["audit_policy"])
     ignored = []
     for name, value in kwargs.items():
         if value is None:
@@ -375,6 +381,21 @@ def payload_argument_names(
     return names, paths
 
 
+
+def _is_near_miss(rule_tool: str, tool_name: str) -> bool:
+    """Typo similarity incl. case and transposition (#70).
+
+    ``Pay`` vs ``pay`` and ``pya`` vs ``pay`` both scored 0.67
+    case-sensitively and slipped under the 0.8 ratio threshold.
+    """
+    a, b = rule_tool.lower(), tool_name.lower()
+    if a == b:
+        return rule_tool != tool_name
+    if sorted(a) == sorted(b):
+        return True  # transposed letters: pya/pay
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.8
+
+
 class Harness:
     """Govern any callable tools through one pipeline (see module doc)."""
 
@@ -452,11 +473,7 @@ class Harness:
                 "trace must be True, False, or an AirframeTracer"
             )
         self.tracer = resolved_tracer
-        if audit_policy not in ("fail_closed", "best_effort"):
-            raise ValueError(
-                "audit_policy must be 'fail_closed' or 'best_effort'"
-            )
-        self.audit_policy = audit_policy
+        self.audit_policy = validate_audit_policy(audit_policy)
         # Failed-tool budget: a tool that ran and raised refunds
         # its reservation. Charge-then-timeout tools may have spent
         # real money before failing; that residual is documented in
@@ -509,9 +526,7 @@ class Harness:
             key = (f"tool:{rule.tool}", tool_name)
             if key in self._rule_warned:
                 continue
-            if difflib.SequenceMatcher(
-                None, rule.tool, tool_name
-            ).ratio() >= 0.8:
+            if _is_near_miss(rule.tool, tool_name):
                 self._rule_warned.add(key)
                 warnings.warn(
                     f"ApprovalRule tool {rule.tool!r} is not registered "
@@ -690,6 +705,9 @@ class Harness:
             # hold denies before the side effect, not at reconcile.
             if self.budget is not None and reservation is not None:
                 self.budget.renew(reservation)
+                # In flight now: the hold must not expire mid-run
+                # and free budget another call then spends (#70).
+                self.budget.pin(reservation)
 
         try:
             result = await self.runner.execute(
@@ -718,9 +736,51 @@ class Harness:
                 tool=name, arguments=arguments,
                 trace_id=self.tracer.trace_id if self.tracer else None,
             ) from err
-        except BaseException:
-            # CancelledError, StallDetectedError, anything: never leak.
-            if self.budget is not None:
+        except BaseException as err:
+            # CancelledError, StallDetectedError, anything.
+            pending = getattr(err, "_airframe_pending_future", None)
+            if pending is not None and reservation is not None \
+                    and getattr(err, "_airframe_pending_kind", "tool") == "tool":
+                # Sync worker still running after cancellation: its
+                # side effect may still land. Hold the reservation
+                # (pinned) and settle when the outcome is known —
+                # refunding now freed budget for a second spend
+                # while the first wire was still in flight (#70).
+                def _settle_pending(fut: Any) -> None:
+                    result = (
+                        None
+                        if fut.cancelled() or fut.exception() is not None
+                        else fut.result()
+                    )
+                    if inspect.isawaitable(result):
+                        # Sync fn returned a coroutine that will
+                        # never be awaited: body never ran.
+                        close = getattr(result, "close", None)
+                        if callable(close):
+                            close()
+                        self._settle_reservation(
+                            reservation, executed=False, success=False
+                        )
+                        return
+                    self._settle_reservation(
+                        reservation,
+                        executed=True,
+                        success=not fut.cancelled()
+                        and fut.exception() is None,
+                    )
+
+                pending.add_done_callback(_settle_pending)
+            elif getattr(err, "_airframe_executed_started", False) \
+                    and isinstance(
+                        err, (asyncio.CancelledError, KeyboardInterrupt)
+                    ):
+                # Cancelled mid-execution, outcome unknown: book
+                # the estimated spend rather than refunding money
+                # that may already have moved (fail closed).
+                self._settle_reservation(
+                    reservation, executed=True, success=True
+                )
+            elif self.budget is not None:
                 self.budget.refund(reservation)
             raise
         if not result.success:
@@ -783,10 +843,10 @@ class Harness:
 
     def wrap(
         self,
-        func: Callable[..., Any],
+        func: Callable[_P, _R],
         name: str | None = None,
         requires_approval: bool = False,
-    ) -> Callable[..., Any]:
+    ) -> Callable[_P, _R]:
         """Register and return a governed version of ``func``.
 
         Sync functions stay sync (safe inside a running event loop),
@@ -794,6 +854,16 @@ class Harness:
         original executes. ``requires_approval=True`` always pauses
         for a human, whatever the tool is named.
         """
+        already = getattr(func, "_airframe_governed_by", None)
+        if already is self:
+            # Wrapping twice double-governs (double approval,
+            # double budget reserve): return the governed callable.
+            return func
+        if already is not None:
+            raise ValueError(
+                "callable is already governed by another Harness; "
+                "wrap the original function instead"
+            )
         tool_name = name or getattr(func, "__name__", type(func).__name__)
         self.registry.register(func, name=tool_name)
         self._warn_rule_argument_typos(tool_name)
@@ -822,13 +892,15 @@ class Harness:
             async def async_governed(*args: Any, **kwargs: Any) -> Any:
                 return await self.call(tool_name, bind(args, kwargs))
 
-            return async_governed
+            async_governed._airframe_governed_by = self  # type: ignore[attr-defined]
+            return cast("Callable[_P, _R]", async_governed)
 
         @functools.wraps(func)
         def governed(*args: Any, **kwargs: Any) -> Any:
             return run_sync(lambda: self.call(tool_name, bind(args, kwargs)))
 
-        return governed
+        governed._airframe_governed_by = self  # type: ignore[attr-defined]
+        return cast("Callable[_P, _R]", governed)
 
     # Adapter constructors: mount this same harness (one policy, one
     # trace) on a framework instead of repeating seven kwargs.
@@ -852,6 +924,12 @@ class Harness:
 
         return govern_mcp_session(session, harness=self)
 
+    @overload
+    def govern(self, func: Callable[_P, _R]) -> Callable[_P, _R]: ...
+    @overload
+    def govern(
+        self, func: None = None, **kwargs: Any
+    ) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]: ...
     def govern(self, func: Callable[..., Any] | None = None, **kwargs: Any) -> Any:
         """Decorator: ``@harness.govern`` or
         ``@harness.govern(requires_approval=True)``."""

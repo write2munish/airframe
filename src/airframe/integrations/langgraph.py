@@ -28,6 +28,7 @@ from airframe.governance import (
     HumanApprovalGate,
     StallDetectedError,
 )
+from airframe.governance.errors import _AllowAllTools
 from airframe.harness import (
     GovernanceDenied,
     Harness,
@@ -48,7 +49,7 @@ _INSTALL_HINT = (
 
 def govern_tools(
     tools: list[Any],
-    allowed_tools: list[str] | None = None,
+    allowed_tools: list[str] | _AllowAllTools | None = None,
     harness: Harness | None = None,
     approval_callback: Callable[[ApprovalRequest], bool | ApprovalDecision] | None = None,
     budget: BudgetTracker | None = None,
@@ -56,7 +57,7 @@ def govern_tools(
     approval_gate: HumanApprovalGate | None = None,
     tracer: AirframeTracer | Literal[False] | None = None,
     trace: bool | AirframeTracer | None = None,
-    audit_policy: AuditPolicy = "fail_closed",
+    audit_policy: AuditPolicy | None = None,
 ) -> list[Any]:
     """Return governed copies of LangChain tools, same names and schemas.
 
@@ -78,7 +79,7 @@ def govern_tools(
             budget=budget,
             estimated_cost_usd=estimated_cost_usd,
             trace=resolve_adapter_trace(trace, tracer),
-            audit_policy=audit_policy,
+            audit_policy=audit_policy or "fail_closed",
         )
     else:
         warn_ignored_adapter_kwargs(

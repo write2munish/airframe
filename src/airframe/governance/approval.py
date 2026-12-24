@@ -249,12 +249,16 @@ _NON_AMOUNT_TOKENS = frozenset({
     "id", "ids", "identifier", "type", "kind", "count", "qty",
     "quantity", "rate", "ratio", "percent", "percentage", "code",
     "name", "currency", "status", "flag", "enabled", "format",
-    "unit", "units", "method", "mode", "date", "time", "at",
+    "method", "mode", "date", "time",
 })
+# Metadata only as a suffix: ``price_unit`` / ``amount_at`` describe
+# money, but ``unit_price``, ``price_per_unit`` and
+# ``amount_at_risk`` ARE money — a veto token anywhere in the name
+# let those bypass step-up/ceilings (#70 blockers).
+_NON_AMOUNT_SUFFIX_TOKENS = frozenset({"unit", "units", "at"})
 _CURRENCY_TOKENS = frozenset({
     "inr", "usd", "eur", "gbp", "jpy", "aud", "cad", "sgd", "aed",
 })
-_MINOR_UNIT_TOKENS = frozenset({"cents", "paise", "pence"})
 
 
 def _name_tokens(name: str) -> list[str]:
@@ -274,19 +278,11 @@ def _is_amount_key(name: str) -> bool:
     tokens = _name_tokens(name)
     if not tokens or any(t in _NON_AMOUNT_TOKENS for t in tokens):
         return False
+    if tokens[-1] in _NON_AMOUNT_SUFFIX_TOKENS and "per" not in tokens:
+        return False
     if any(t in _AMOUNT_TOKENS for t in tokens):
         return True
     return len(tokens) >= 2 and tokens[-1] in _CURRENCY_TOKENS
-
-
-def _minor_unit_scale(name: str) -> float:
-    """Auto-detected minor units normalise to major units so
-    ``amount=5`` beside ``amount_cents=900`` binds as 9, not 900.
-    An explicitly named argument (rule / amount_argument) still
-    compares raw — the caller chose its units."""
-    if any(t in _MINOR_UNIT_TOKENS for t in _name_tokens(name)):
-        return 0.01
-    return 1.0
 
 
 @dataclass
@@ -305,7 +301,7 @@ class _ArgumentScan:
     truncated: bool = False
 
 
-_MAX_SCAN_DEPTH = 8
+_MAX_SCAN_DEPTH = 32
 _MAX_SCAN_NODES = 1_000_000
 
 
@@ -320,6 +316,12 @@ def _scan_arguments(arguments: dict[str, Any]) -> _ArgumentScan:
     by_name: dict[str, list[Any]] = {}
     truncated = False
     seen: set[int] = set()
+    # Keep every visited container alive for the scan: temporary
+    # model_dump() dicts are freed as soon as they are processed,
+    # and CPython then reuses their id() for the next model's dump
+    # — a bare id() set read that as "already visited" and hid
+    # every amount after the first in a list of models (#70).
+    seen_refs: list[Any] = []
     nodes = 0
     stack: list[tuple[Any, int]] = [(arguments, 0)]
     while stack:
@@ -337,6 +339,7 @@ def _scan_arguments(arguments: dict[str, Any]) -> _ArgumentScan:
             if id(value) in seen:
                 continue
             seen.add(id(value))
+            seen_refs.append(value)
             for key, item in value.items():
                 if isinstance(key, str):
                     by_name.setdefault(key, []).append(item)
@@ -386,6 +389,7 @@ def _scan_arguments(arguments: dict[str, Any]) -> _ArgumentScan:
         if id(value) in seen:
             continue
         seen.add(id(value))
+        seen_refs.append(value)
         if named:
             for key, item in named:
                 by_name.setdefault(key, []).append(item)
@@ -882,11 +886,13 @@ class HumanApprovalGate:
         """True if the action name is sensitive, an ApprovalRule matches,
         or the step-up auth threshold is crossed.
 
-        ``command_or_action`` is the tool/action name. For backwards
-        compatibility a full action string is accepted, but only its
-        first token (the name) is matched when arguments are given.
+        ``command_or_action`` is the tool/action name, verbatim:
+        CrewAI/LangChain tool names contain spaces ("Refund
+        Payment"), and matching only the first token meant rules
+        for such tools never fired and "Records Delete" was not
+        flagged sensitive (#70 blockers).
         """
-        name = command_or_action.split()[0] if arguments is not None else command_or_action
+        name = command_or_action.strip()
         normalised = self._normalise(name)
         # Shell-style tools: the command argument IS the action.
         if arguments and isinstance(arguments.get("command"), str):
@@ -960,7 +966,7 @@ class HumanApprovalGate:
             action_description
             if isinstance(action_description, ApprovalRequest)
             else ApprovalRequest(
-                tool_name or action_description.split()[0], arguments or {}
+                tool_name or action_description.strip(), arguments or {}
             )
         )
         try:
@@ -1053,7 +1059,7 @@ class HumanApprovalGate:
             action_description
             if isinstance(action_description, ApprovalRequest)
             else ApprovalRequest(
-                tool_name or action_description.split()[0], arguments or {}
+                tool_name or action_description.strip(), arguments or {}
             )
         )
         try:
@@ -1273,10 +1279,14 @@ class HumanApprovalGate:
             amount = _coerce_amount(raw)
             if amount is None:
                 return None
-            if amount_argument is None:
-                # Auto-detected minor units normalise to major so
-                # amount=5 beside amount_cents=900 binds as 9.
-                amount *= _minor_unit_scale(name)
+            # Minor units compare RAW, auto-detected or named:
+            # normalising amount_cents x0.01 silently made a
+            # cents-denominated threshold/ceiling 100x laxer and
+            # read JPY (no minor unit) amounts 100x small (#70
+            # blockers). Set thresholds in the units the tool
+            # actually sends; over-triggering on amount=5 beside
+            # amount_cents=900 fails closed, under-triggering
+            # fails open.
             amounts.append(amount)
         if not amounts:
             return None

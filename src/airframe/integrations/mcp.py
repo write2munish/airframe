@@ -27,7 +27,7 @@ from airframe.governance import (
     HumanApprovalGate,
     StallDetectedError,
 )
-from airframe.governance.errors import validate_str_collection
+from airframe.governance.errors import _AllowAllTools, validate_str_collection
 from airframe.harness import (
     GovernanceDenied,
     Harness,
@@ -44,13 +44,17 @@ class GovernedMCPSession:
     """Wraps an MCP ClientSession with Airframe governance."""
 
     def __init__(self, session: Any, harness: Harness,
-                 allowed_tools: list[str] | None = None) -> None:
+                 allowed_tools: list[str] | _AllowAllTools | None = None) -> None:
         self._session = session
         self._harness = harness
+        # ALLOW_ALL_TOOLS: register any name the server is asked
+        # for (the harness allowlist is the gate); a bare sentinel
+        # used to crash validate_str_collection (#70).
         self._allowed = (
-            None if allowed_tools is None else set(
-                validate_str_collection(allowed_tools, "allowed_tools")
-            )
+            None
+            if allowed_tools is None
+            or isinstance(allowed_tools, _AllowAllTools)
+            else set(validate_str_collection(allowed_tools, "allowed_tools"))
         )
 
     def __getattr__(self, item: str) -> Any:
@@ -129,7 +133,7 @@ class GovernedMCPSession:
 
 def govern_mcp_session(
     session: Any,
-    allowed_tools: list[str] | None = None,
+    allowed_tools: list[str] | _AllowAllTools | None = None,
     harness: Harness | None = None,
     approval_gate: HumanApprovalGate | None = None,
     approval_callback: Callable[[ApprovalRequest], bool | ApprovalDecision] | None = None,
@@ -137,7 +141,7 @@ def govern_mcp_session(
     estimated_cost_usd: float = 0.0,
     tracer: AirframeTracer | Literal[False] | None = None,
     trace: bool | AirframeTracer | None = None,
-    audit_policy: AuditPolicy = "fail_closed",
+    audit_policy: AuditPolicy | None = None,
 ) -> GovernedMCPSession:
     """Return a governed wrapper around an MCP client session."""
     if harness is None:
@@ -150,7 +154,7 @@ def govern_mcp_session(
             budget=budget,
             estimated_cost_usd=estimated_cost_usd,
             trace=resolve_adapter_trace(trace, tracer),
-            audit_policy=audit_policy,
+            audit_policy=audit_policy or "fail_closed",
         )
     else:
         warn_ignored_adapter_kwargs(

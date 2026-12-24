@@ -424,6 +424,11 @@ class AirframeTracer:
             self._finalizer = weakref.finalize(
                 self, _close_quietly, self._file
             )
+            # GC only, not interpreter exit: an exit finalizer ran
+            # before user atexit hooks registered earlier, closing
+            # the trace under their final logging (#70). Spans are
+            # flushed per write; the OS closes the handle at exit.
+            self._finalizer.atexit = False
         return self._file
 
     def ensure_writable(self) -> None:

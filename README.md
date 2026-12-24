@@ -69,8 +69,10 @@ def refund_payment(account_id: str, amount_inr: float) -> dict: ...
 ```
 
 Dry-run policy without executing: `harness.check("refund_payment", {...})`
-returns the decision and reason. Audit tracing is on by default
-(local JSONL, `airframe trace`); `trace=False` disables it. If the
+returns the decision and reason. Audit tracing is on by default:
+local JSONL under `.airframe/traces/` in the working directory
+(`airframe trace` reads it, `airframe report` aggregates it);
+`trace=False` disables it. If the
 trace cannot be written, execution refuses by default
 (`audit_policy="fail_closed"`); pass `audit_policy="best_effort"` to
 log a warning and execute anyway. `harness.flush()` / `harness.close()`

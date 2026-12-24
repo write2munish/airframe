@@ -21,6 +21,20 @@ All notable changes to Airframe are documented here. The format follows
   support) delegate to the tracer. Adapters accept canonical
   `trace=`; their `tracer=` is now a deprecated alias.
 
+### Changed
+- Breaking validations (#70): bare-string policy collections
+  (`Delegation(tools="refund_*")`, `allowed_tools="..."`,
+  `sensitive_patterns="..."`, single-rule `rules=`) raise
+  `ValueError`; `Budget` rejects unknown/typo'd fields and
+  strict cap types; rule thresholds, delegation ceilings and
+  timestamps are type-validated at construction (bool/str/
+  non-finite raise); predicate-less `ApprovalRule` matches its
+  tool; `sensitive_patterns=[]` disables defaults; adapter
+  `audit_policy` defaults to `None` (harness policy wins, bogus
+  values raise even beside `harness=`); wrapping an
+  already-governed callable returns it (same harness) or raises
+  (another harness); minor-unit amounts compare raw (above).
+
 ### Fixed
 - Reviewer final round (#70), bug fixes only: cancellation /
   KeyboardInterrupt / stall are never masked as audit-write
@@ -50,6 +64,16 @@ All notable changes to Airframe are documented here. The format follows
   `check()` and `call()` agree on denial kind (allowlist first).
   Known residual: a failed tool refunds its reservation even if
   it spent before failing (charge-then-timeout) — see API docs.
+- Release blockers (#70): list-of-models amounts after the first
+  were hidden by id() reuse in the argument scan (fail-open);
+  `unit_price` / `price_per_unit` / `amount_at_risk` bypassed
+  step-up via the metadata-token veto; minor-unit normalisation
+  made cents thresholds 100x laxer (reverted, raw comparison);
+  spaced tool names ("Refund Payment") never matched rules;
+  cancelling a sync tool refunded budget while its worker thread
+  still executed (settlement now waits for the worker outcome,
+  daemon threads, hold pinned during execution); an open stall
+  breaker now denies before execution until `reset()`.
 - Reviewer round 3 findings (#70): execution errors and stalls
   after a tool ran render `EXECUTED ...` in every adapter (never a
   plain `DENIED` inviting a blind retry; `GovernanceDenied.executed`,
@@ -60,9 +84,8 @@ All notable changes to Airframe are documented here. The format follows
   `priceCents`) and non-token names (`payout`, `principal`, `fee`,
   `amt`, `transfer_value`, `refund_inr`); depth/node cut-off fails
   closed instead of silently missing a hidden amount. `price_id` /
-  `total_count` are no longer amounts, and auto-detected minor
-  units normalise to major (`amount_cents=900` binds as 9 beside
-  `amount=5`; explicitly named arguments still compare raw).
+  `total_count` are no longer amounts; minor units compare raw
+  (see release-blocker entry above).
   Typo warnings cover `ALLOW_ALL_TOOLS` near-miss tool names,
   dotted-path tails and MCP/OpenAI schema parameters, without
   false-positiving plain names that match nested fields. Argument

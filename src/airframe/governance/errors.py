@@ -5,15 +5,28 @@ from __future__ import annotations
 import copy
 import json
 import re
+from dataclasses import fields, is_dataclass
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 #: What happens when the audit trace cannot be written (#65).
 #: ``fail_closed`` (default): refuse to execute without an audit
 #: record. ``best_effort``: log a warning and execute anyway — the
 #: call proceeds, the audit record may be missing.
 AuditPolicy = Literal["fail_closed", "best_effort"]
+
+
+def validate_audit_policy(value: Any) -> AuditPolicy:
+    """Reject a bogus audit_policy everywhere, including beside
+    ``harness=`` where the adapter value would otherwise be
+    warned-and-ignored without ever being checked (#70)."""
+    if value not in ("fail_closed", "best_effort"):
+        raise ValueError(
+            "audit_policy must be 'fail_closed' or 'best_effort'"
+        )
+    return cast(AuditPolicy, value)
 
 if TYPE_CHECKING:
     from airframe.governance.approval import ApprovalDecision
@@ -35,17 +48,62 @@ def safe_str(value: Any) -> str:
         return f"<{type(value).__name__}>"
 
 
-def _json_safe(value: Any, _depth: int = 0) -> Any:
+def _json_safe(value: Any, _depth: int = 0, _seen: set[int] | None = None) -> Any:
+    """JSON-safe rendering without repr corruption (#70).
+
+    Depth cap is generous (agent JSON nested past 8 used to
+    forward as a repr string through the OpenAI adapter); bytes
+    decode as UTF-8 text instead of ``"b'ab'"``; Decimal/date/
+    UUID/Enum/model values keep their JSON meaning. Cycles and
+    absurd depth degrade to a bounded placeholder, never crash.
+    """
     if isinstance(value, int) and not isinstance(value, bool):
         return value if value.bit_length() <= 4096 else safe_str(value)
-    if _depth > 8:
-        return safe_str(value)
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v, _depth + 1) for k, v in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe(v, _depth + 1) for v in value]
     if isinstance(value, (str, float, bool)) or value is None:
         return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return safe_str(value)
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return _json_safe(value.value, _depth + 1, _seen)
+    if _depth > 100:
+        return "<nested too deep>"
+    if isinstance(value, dict):
+        seen = _seen if _seen is not None else set()
+        if id(value) in seen:
+            return "<cycle>"
+        seen.add(id(value))
+        try:
+            return {
+                safe_str(k): _json_safe(v, _depth + 1, seen)
+                for k, v in value.items()
+            }
+        finally:
+            seen.discard(id(value))
+    if isinstance(value, (list, tuple, set, frozenset)):
+        seen = _seen if _seen is not None else set()
+        if id(value) in seen:
+            return "<cycle>"
+        seen.add(id(value))
+        try:
+            return [_json_safe(v, _depth + 1, seen) for v in value]
+        finally:
+            seen.discard(id(value))
+    if hasattr(value, "model_dump"):
+        try:
+            return _json_safe(value.model_dump(), _depth + 1, _seen)
+        except Exception:
+            return safe_str(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            f.name: _json_safe(getattr(value, f.name), _depth + 1, _seen)
+            for f in fields(value)
+        }
     return safe_str(value)
 
 
@@ -55,27 +113,42 @@ def safe_json_dumps(value: Any) -> str:
 
 
 def _argument_values(value: Any, out: list[Any], seen: set[int]) -> None:
-    """Collect argument values recursively, cycle-guarded (#59)."""
-    if id(value) in seen:
-        return
-    if isinstance(value, dict):
-        seen.add(id(value))
-        for item in value.values():
-            _argument_values(item, out, seen)
-    elif isinstance(value, (list, tuple, set, frozenset)):
-        seen.add(id(value))
-        for item in value:
-            _argument_values(item, out, seen)
-    elif hasattr(value, "model_dump"):
-        seen.add(id(value))
-        try:
-            _argument_values(value.model_dump(), out, seen)
-        except Exception:
-            out.append(value)
-    elif isinstance(value, bool) or value is None:
-        return
-    else:
-        out.append(value)
+    """Collect argument values, cycle-guarded (#59).
+
+    Iterative (deep payloads must not RecursionError) and visited
+    containers are kept alive in ``refs``: a temporary model_dump()
+    dict freed mid-walk has its id() reused by the next model,
+    which a bare id() set would read as already-collected (#70).
+    """
+    refs: list[Any] = []
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            refs.append(item)
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            refs.append(item)
+            stack.extend(item)
+        elif hasattr(item, "model_dump"):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            refs.append(item)
+            try:
+                stack.append(item.model_dump())
+            except Exception:
+                out.append(item)
+        elif isinstance(item, bool) or item is None:
+            continue
+        else:
+            out.append(item)
 
 
 def _redaction_variants(value: Any) -> list[tuple[str, bool]]:
@@ -98,10 +171,18 @@ def _redaction_variants(value: Any) -> list[tuple[str, bool]]:
     if isinstance(value, bool):
         numeric = None
     elif isinstance(value, (int, float, Decimal)):
-        try:
-            numeric = Decimal(str(value))
-        except InvalidOperation:
+        # str(10**5000) raises ValueError (digit limit): a huge
+        # amount beside a tool error must not crash redaction
+        # after execution (#70). Its safe_str placeholder is the
+        # only variant; the raw digits cannot appear in a reason
+        # rendered through safe_str either.
+        if isinstance(value, int) and value.bit_length() > 4096:
             numeric = None
+        else:
+            try:
+                numeric = Decimal(str(value))
+            except (InvalidOperation, ValueError):
+                numeric = None
     elif isinstance(value, str):
         try:
             numeric = Decimal(text.replace(",", ""))
@@ -111,9 +192,17 @@ def _redaction_variants(value: Any) -> list[tuple[str, bool]]:
         if abs(numeric) < 10 and numeric == int(numeric):
             return []  # 0-9: everywhere in reasons, not identifying
         plain = format(numeric.normalize(), "f") if numeric else "0"
+        if len(plain) > 64:
+            # Decimal("1e5000"): derived forms are enormous and
+            # int() on them hits the digit limit. Exact text only.
+            plain = text
         variants.append((plain, len(plain) < 4))
         int_part, _, frac = plain.partition(".")
-        grouped = f"{int(int_part):,}" if int_part.lstrip("-").isdigit() else int_part
+        grouped = (
+            f"{int(int_part):,}"
+            if int_part.lstrip("-").isdigit() and len(int_part) <= 64
+            else int_part
+        )
         if grouped != int_part:
             variants.append((grouped + (f".{frac}" if frac else ""), False))
             variants.append((grouped, False))
@@ -130,6 +219,11 @@ def _redaction_variants(value: Any) -> list[tuple[str, bool]]:
         variants.append((compact[:4], True))
         if len(compact) >= 10:
             variants.append((compact[-6:], True))
+            # BIN (first 6) and last-8 are identifying partials
+            # too; masked-card renderings leak exactly these.
+            variants.append((compact[:6], True))
+        if len(compact) >= 12:
+            variants.append((compact[-8:], True))
     if text.isalpha() and len(text) >= 7:
         variants.append((text[:4], True))
     # De-duplicate, longest first.
@@ -162,8 +256,18 @@ def redact_argument_values(
     values: list[Any] = []
     _argument_values(arguments, values, set())
     variants: list[tuple[str, bool]] = []
+    seen_variants: set[tuple[str, bool]] = set()
     for value in values:
-        variants.extend(_redaction_variants(value))
+        for pair in _redaction_variants(value):
+            key = (pair[0].lower(), pair[1])
+            if key not in seen_variants:
+                seen_variants.add(key)
+                variants.append(pair)
+    # Prefilter with C-speed substring search: running a regex
+    # per variant over a 200 KB error with 2,000 arguments took
+    # 13s on the event loop (#70). Almost no variant is present.
+    text_lower = text.lower()
+    variants = [v for v in variants if v[0].lower() in text_lower]
     for variant, token_only in sorted(variants, key=lambda v: -len(v[0])):
         if token_only:
             text = re.sub(

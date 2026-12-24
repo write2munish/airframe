@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from airframe.governance.errors import validate_str_collection
 from airframe.sensors.base import Sensor, SensorResult
 
 
@@ -18,7 +19,11 @@ class ToolCallValidatorSensor(Sensor):
         required_params: dict[str, list[str]] | None = None,
     ) -> None:
         self._name = name
-        self.allowed_tools = allowed_tools
+        self.allowed_tools = (
+            None if allowed_tools is None else list(
+                validate_str_collection(allowed_tools, "allowed_tools")
+            )
+        )
         self.required_params = required_params or {}
 
     @property

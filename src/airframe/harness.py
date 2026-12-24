@@ -51,6 +51,7 @@ from airframe.governance.errors import (
     _AllowAllTools,
     format_validation_error,
     redact_argument_values,
+    validate_str_collection,
 )
 from airframe.telemetry import AirframeTracer
 from airframe.tools import ToolRegistry, ToolRunner
@@ -62,15 +63,37 @@ def denial_text(err: BaseException) -> str:
     """Render a governance failure as an adapter denial string.
 
     Adapters return this to the agent instead of crashing the
-    framework loop — including ``AuditWriteError`` (#65), which
-    carries the distinct ``audit_write_failed`` kind so the agent
-    does not mistake it for an ordinary policy denial.
+    framework loop — including ``AuditWriteError`` (#65). When the
+    tool already executed before the audit write failed, the text
+    must not read as a plain refusal (#70): it says EXECUTED, tells
+    the agent not to retry (a retry could double-execute, e.g. a
+    second refund), and carries the result/error. Only a call that
+    never ran reads DENIED.
     """
     if isinstance(err, GovernanceDenied):
         return f"DENIED by Airframe governance [{err.kind.value}]: {err}"
+    result = getattr(err, "result", None)
+    executed = result is not None and (
+        result.success
+        or result.reason_code is DenialReason.EXECUTION_ERROR
+    )
+    if executed and result is not None:
+        if result.success:
+            outcome = f"result: {result.output!r}"[:600]
+        else:
+            outcome = f"tool error: {result.error}"[:600]
+        return (
+            f"EXECUTED by Airframe governance "
+            f"[{DenialReason.AUDIT_WRITE_FAILED.value}]: the tool "
+            f"'{result.tool_name}' already ran and its side effect "
+            f"stands; only the audit record failed to write ({err}). "
+            f"Do NOT retry this call — retrying could double-execute "
+            f"it. {outcome}"
+        )
     return (
         f"DENIED by Airframe governance "
-        f"[{DenialReason.AUDIT_WRITE_FAILED.value}]: {err}"
+        f"[{DenialReason.AUDIT_WRITE_FAILED.value}]: {err} "
+        f"(the tool did not execute)"
     )
 
 
@@ -189,10 +212,28 @@ class Harness:
                 "allowed_tools is required: pass an explicit list "
                 "([] denies everything) or ALLOW_ALL_TOOLS"
             )
+        if not isinstance(allowed_tools, _AllowAllTools):
+            # Bare string / tuple / set: normalise or raise — a tuple
+            # previously read as "no allowlist" downstream (#70).
+            allowed_tools = list(validate_str_collection(
+                allowed_tools, "allowed_tools"
+            ))
+        if approval_gate is not None and isinstance(allowed_tools, list):
+            for rule in approval_gate.rules:
+                if rule.tool not in allowed_tools:
+                    # A rule for a tool that can never run is almost
+                    # certainly a typo and would silently never match.
+                    warnings.warn(
+                        f"ApprovalRule tool {rule.tool!r} is not in "
+                        f"allowed_tools {allowed_tools}; the rule can "
+                        f"never match — check for a typo",
+                        UserWarning, stacklevel=2,
+                    )
         if not math.isfinite(estimated_cost_usd) or estimated_cost_usd < 0:
             raise ValueError("estimated_cost_usd must be finite and >= 0")
         self.registry = ToolRegistry()
         self._approval_required_tools: set[str] = set()
+        self._rule_warned: set[tuple[str, str]] = set()
         if tracer is not None:
             warnings.warn(
                 "Harness(tracer=...) is deprecated; use trace=... "
@@ -235,12 +276,39 @@ class Harness:
             budget.tracer = resolved_tracer
         self.estimated_cost_usd = estimated_cost_usd
 
+    def _warn_rule_argument_typos(self, tool_name: str) -> None:
+        """Warn once when an ApprovalRule names an argument the
+        registered tool does not have — it would silently never
+        match (#70). Skipped for **kwargs tools (any argument is
+        possible) and dotted paths whose head is a real parameter."""
+        if tool_name not in self.registry:
+            return
+        reg_tool = self.registry.get(tool_name)
+        if reg_tool.args_model.model_config.get("extra") == "allow":
+            return
+        params = set(reg_tool.args_model.model_fields)
+        for rule in self.runner.approval_gate.rules:
+            if rule.tool != tool_name:
+                continue
+            head = rule.argument.split(".")[0]
+            if head in params or (tool_name, rule.argument) in self._rule_warned:
+                continue
+            self._rule_warned.add((tool_name, rule.argument))
+            warnings.warn(
+                f"ApprovalRule argument {rule.argument!r} is not a "
+                f"parameter of tool {tool_name!r} "
+                f"(parameters: {sorted(params)}); the rule can never "
+                f"match — check for a typo",
+                UserWarning, stacklevel=3,
+            )
+
     def check(
         self, name: str, arguments: dict[str, Any] | None = None
     ) -> GovernanceDecision:
         """Dry-run policy for a call: decision + reason, no execution,
         no budget reserved, approval callback not invoked."""
         args = dict(arguments or {})
+        self._warn_rule_argument_typos(name)
 
         def deny(
             code: DenialReason, reason: str, approval: bool = False
@@ -296,6 +364,7 @@ class Harness:
 
     async def call(self, name: str, arguments: dict[str, Any]) -> Any:
         """Execute a registered tool through the full pipeline."""
+        self._warn_rule_argument_typos(name)
         if self.tracer is not None:
             # Write-check the audit trace before reserving budget or
             # executing: on a read-only filesystem this fails closed
@@ -424,6 +493,7 @@ class Harness:
         """
         tool_name = name or func.__name__
         self.registry.register(func, name=tool_name)
+        self._warn_rule_argument_typos(tool_name)
         if requires_approval:
             self._approval_required_tools.add(tool_name)
         signature = inspect.signature(func)

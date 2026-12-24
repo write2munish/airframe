@@ -21,6 +21,18 @@ All notable changes to Airframe are documented here. The format follows
   support) delegate to the tracer. Adapters accept canonical
   `trace=`; their `tracer=` is now a deprecated alias.
 
+### Fixed
+- Reviewer round 2 Med findings (#70): huge finite amounts
+  (`10**400`) bind as inf instead of crashing `OverflowError`;
+  adapters render a post-execution audit failure as
+  `EXECUTED ... Do NOT retry` with the result, not a plain refusal;
+  bare-string policy collections (`Delegation(tools="refund_*")`,
+  `allowed_tools=...`, `sensitive_patterns=...`, `rules=...`) raise
+  instead of iterating characters fail-open; typo'd `ApprovalRule`
+  tool/argument warns at construction/registration; nested-model
+  and minor-unit (`amount_cents`) amounts bind rules, delegation
+  ceilings and step-up thresholds (minor units compare raw).
+
 ### Documentation
 - PII redaction documented as best-effort in README and API docs
   (#65): recognizers miss entities; block mode / upstream handling

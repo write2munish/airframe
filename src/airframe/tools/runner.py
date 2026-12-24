@@ -26,6 +26,7 @@ from airframe.governance.errors import (
     _AllowAllTools,
     format_validation_error,
     redact_argument_values,
+    validate_str_collection,
 )
 from airframe.sensors.tier2_semantic import ToolCallValidatorSensor
 from airframe.tools.registry import ToolNotFoundError, ToolRegistry
@@ -74,12 +75,30 @@ class ToolRunner:
         self.registry = registry
         # Fail closed: None and [] both deny everything. Allow every
         # registered tool only via the explicit ALLOW_ALL_TOOLS.
-        self.allowed_tools: list[str] | _AllowAllTools = (
-            [] if allowed_tools is None else allowed_tools
-        )
-        self.approval_required_tools = (
-            approval_required_tools if approval_required_tools is not None else set()
-        )
+        self.allowed_tools: list[str] | _AllowAllTools
+        if allowed_tools is None:
+            self.allowed_tools = []
+        elif isinstance(allowed_tools, _AllowAllTools):
+            self.allowed_tools = allowed_tools
+        else:
+            # Bare string/tuple/set normalised or rejected (#70): a
+            # non-list previously read as "no allowlist" in execute.
+            self.allowed_tools = list(validate_str_collection(
+                allowed_tools, "allowed_tools"
+            ))
+        if approval_required_tools is None:
+            self.approval_required_tools = set()
+        elif isinstance(approval_required_tools, set):
+            # Keep identity: Harness adds requires_approval tools to
+            # this same set after construction.
+            validate_str_collection(
+                approval_required_tools, "approval_required_tools"
+            )
+            self.approval_required_tools = approval_required_tools
+        else:
+            self.approval_required_tools = set(validate_str_collection(
+                approval_required_tools, "approval_required_tools"
+            ))
         self.approval_gate = approval_gate or HumanApprovalGate()
         self.stall_detector = stall_detector
         self.approval_callback = approval_callback
@@ -196,7 +215,14 @@ class ToolRunner:
         approval_attrs: dict[str, Any] | None = None,
     ) -> ToolExecutionResult:
         args = dict(arguments or {})
-        effective_allowed = allowed_tools if allowed_tools is not None else self.allowed_tools
+        if allowed_tools is None or isinstance(allowed_tools, _AllowAllTools):
+            effective_allowed = (
+                self.allowed_tools if allowed_tools is None else allowed_tools
+            )
+        else:
+            effective_allowed = list(validate_str_collection(
+                allowed_tools, "allowed_tools"
+            ))
 
         # Hash, never store raw argument values in stall signatures (#59).
         canonical_sig = tool_name + ":" + hashlib.sha256(

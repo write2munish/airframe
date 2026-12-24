@@ -79,6 +79,38 @@ def format_validation_error(err: Exception) -> str:
     return f"ValidationError: {type(err).__name__}"
 
 
+def validate_str_collection(
+    value: Any, field: str, *, allow_empty: bool = True
+) -> tuple[str, ...]:
+    """Normalise a policy name collection, rejecting bare strings (#70).
+
+    ``Delegation(tools="refund_*")`` iterating characters made ``*``
+    match every tool — a config typo that failed open. Any sequence
+    field of names goes through here: a bare ``str``/``bytes`` raises,
+    entries must be non-empty strings, lists/sets become tuples.
+    """
+    if isinstance(value, (str, bytes)):
+        raise ValueError(
+            f"{field} must be a collection of names, not a single string; "
+            f"did you mean [{value!r}]?"
+        )
+    try:
+        items = tuple(value)
+    except TypeError:
+        raise ValueError(
+            f"{field} must be a collection of names, "
+            f"got {type(value).__name__}"
+        ) from None
+    for item in items:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f"{field} entries must be non-empty strings, got {item!r}"
+            )
+    if not items and not allow_empty:
+        raise ValueError(f"{field} must name at least one entry")
+    return items
+
+
 class GovernanceError(RuntimeError):
     """Base exception for agent governance and circuit breaker violations."""
     pass

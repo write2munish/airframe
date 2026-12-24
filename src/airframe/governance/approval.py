@@ -9,7 +9,7 @@ import re
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Iterable
 
 from airframe.governance.errors import (
@@ -17,6 +17,7 @@ from airframe.governance.errors import (
     ApprovalRequest,
     DenialReason,
     redact_argument_values,
+    validate_str_collection,
 )
 
 
@@ -26,23 +27,27 @@ def _coerce_amount(value: Any) -> float | None:
     Accepts int/float/Decimal/Fraction/any numbers.Real and numeric
     strings — a Decimal("99999") amount must not bypass a threshold
     just because it is not an int/float (#61). Bool is not an amount.
-    Non-finite values (NaN/inf, incl. Decimal) return None; a finite
-    magnitude too large for float returns inf so ceilings/thresholds
-    still bind it.
+    Non-finite values (NaN/inf, incl. Decimal/str forms) return None;
+    a finite magnitude too large for float (``10**400``, ``"1e400"``)
+    returns signed inf so ceilings/thresholds still bind it instead
+    of crashing on OverflowError (#70).
     """
     if isinstance(value, bool):
         return None
     if isinstance(value, str):
         try:
-            value = float(value)
-        except ValueError:
+            value = Decimal(value.strip())
+        except InvalidOperation:
             return None
     if isinstance(value, Decimal):
         if not value.is_finite():
             return None
     elif isinstance(value, numbers.Real):
-        if not math.isfinite(value):
-            return None
+        try:
+            if not math.isfinite(value):
+                return None
+        except OverflowError:
+            pass  # finite, just too large for float: binds as inf below
     else:
         return None
     try:
@@ -52,17 +57,26 @@ def _coerce_amount(value: Any) -> float | None:
 
 
 def _is_nonfinite_number(value: Any) -> bool:
-    """True for NaN/inf in any numeric type (incl. Decimal/str)."""
+    """True for NaN/inf in any numeric type (incl. Decimal/str).
+
+    A huge finite int/Fraction is not non-finite; math.isfinite
+    raises OverflowError on it, which must not crash the gate (#70).
+    """
     if isinstance(value, bool):
         return False
     if isinstance(value, str):
         try:
-            value = float(value)
-        except ValueError:
+            value = Decimal(value.strip())
+        except InvalidOperation:
             return False
     if isinstance(value, Decimal):
         return not value.is_finite()
-    return isinstance(value, numbers.Real) and not math.isfinite(value)
+    if not isinstance(value, numbers.Real):
+        return False
+    try:
+        return not math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _normalise_auth_methods(
@@ -97,6 +111,96 @@ def _normalise_auth_methods(
     return tuple(sorted(normalised))
 
 
+
+# Amount argument names auto-detected for delegation ceilings / step-up.
+_AMOUNT_ARGUMENTS = (
+    "amount", "amount_inr", "amount_usd", "amount_eur", "amount_cents",
+    "amount_paise", "total_amount", "total", "value", "price", "cost",
+    "cost_usd",
+)
+
+
+def _is_amount_key(name: str) -> bool:
+    """Amount-like argument name (#70): known names, or any name with
+    an amount/total/price/cost token (``refund_amount``,
+    ``amount_cents``, ``grand_total``). Minor-unit names such as
+    ``amount_cents`` compare raw — set thresholds in minor units."""
+    lowered = name.lower()
+    if lowered in _AMOUNT_ARGUMENTS:
+        return True
+    tokens = re.split(r"[^a-z]+", lowered)
+    return any(t in ("amount", "total", "price", "cost") for t in tokens)
+
+
+def _iter_named_values(
+    value: Any, _depth: int = 0, _seen: set[int] | None = None
+) -> Iterable[tuple[str, Any]]:
+    """Yield (key, value) for every mapping/model field, recursively.
+
+    Nested models and dicts (``payment={"amount": ...}``) must not
+    hide an amount from rules/ceilings (#70). Depth- and cycle-guarded.
+    """
+    if _depth > 8:
+        return
+    if _seen is None:
+        _seen = set()
+    if id(value) in _seen:
+        return
+    if isinstance(value, dict):
+        _seen.add(id(value))
+        for key, item in value.items():
+            if isinstance(key, str):
+                yield key, item
+            yield from _iter_named_values(item, _depth + 1, _seen)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        _seen.add(id(value))
+        for item in value:
+            yield from _iter_named_values(item, _depth + 1, _seen)
+    elif hasattr(value, "model_dump"):
+        _seen.add(id(value))
+        try:
+            dumped = value.model_dump()
+        except Exception:
+            return
+        yield from _iter_named_values(dumped, _depth + 1, _seen)
+
+
+def _find_argument_values(
+    arguments: dict[str, Any], argument: str
+) -> list[Any]:
+    """All values for ``argument``: dotted path (``payment.amount``)
+    resolves exactly; a plain name matches at any nesting depth."""
+    if "." in argument:
+        current: Any = arguments
+        for part in argument.split("."):
+            if isinstance(current, dict) and part in current:
+                current = current[part]
+            elif isinstance(current, (list, tuple)) and part.isdigit() \
+                    and int(part) < len(current):
+                current = current[int(part)]
+            elif hasattr(current, part):
+                current = getattr(current, part)
+            else:
+                return []
+        return [current]
+    return [v for k, v in _iter_named_values(arguments) if k == argument]
+
+
+def _amount_values(
+    arguments: dict[str, Any], amount_argument: str | None
+) -> list[tuple[str, Any]]:
+    """(name, value) amount candidates: the named argument (nested
+    included), or every amount-like field at any depth."""
+    if amount_argument:
+        return [
+            (amount_argument, v)
+            for v in _find_argument_values(arguments, amount_argument)
+        ]
+    return [
+        (k, v) for k, v in _iter_named_values(arguments) if _is_amount_key(k)
+    ]
+
+
 @dataclass(frozen=True)
 class ApprovalRule:
     """Argument-aware approval: require a human when a tool argument
@@ -116,6 +220,12 @@ class ApprovalRule:
     allowed_auth_methods: Iterable[str] | None = None
 
     def __post_init__(self) -> None:
+        for field_name in ("tool", "argument"):
+            field_value = getattr(self, field_name)
+            if not isinstance(field_value, str) or not field_value.strip():
+                raise ValueError(
+                    f"ApprovalRule {field_name} must be a non-empty string"
+                )
         for name, value in (("gt", self.gt), ("lt", self.lt)):
             if value is not None and (
                 isinstance(value, bool) or _coerce_amount(value) is None
@@ -128,36 +238,46 @@ class ApprovalRule:
         )
 
     def matches(self, tool_name: str, arguments: dict[str, Any]) -> bool:
-        if tool_name != self.tool or self.argument not in arguments:
+        if tool_name != self.tool:
             return False
-        value = arguments[self.argument]
+        # Plain names match at any nesting depth and dotted paths
+        # (``payment.amount``) resolve exactly, so a nested model
+        # cannot hide the amount from the rule (#70). Any matching
+        # value crossing the threshold triggers approval.
+        values = _find_argument_values(arguments, self.argument)
+        if not values:
+            return False
         if self.equals is not None:
-            return bool(value == self.equals)
-        if _is_nonfinite_number(value):
-            # NaN compares False against every threshold, so without this
-            # a NaN amount would slip past the rule entirely. Force the
-            # approval gate, which denies non-finite amounts outright.
-            return True
-        coerced = _coerce_amount(value)
-        if coerced is None:
-            # Present but unreadable as a number ("99999x", a dict, a
-            # list from an untyped/Any/str parameter): it cannot prove
-            # it is under the threshold, so require approval instead
-            # of waving it past the rule (#63). Present-but-None is
-            # the same: a tool may treat None as "no limit". Only an
-            # absent argument (handled above) and bool (never an
-            # amount, #61) do not match.
-            if isinstance(value, bool):
-                return False
-            return self.gt is not None or self.lt is not None
-        value = coerced
-        # Magnitude binds for gt thresholds (#57): a -20000 refund is
-        # as consequential as +20000 and must not slip under a
-        # gt=5000 approval rule by sign alone.
-        if self.gt is not None and abs(value) > self.gt:
-            return True
-        return self.lt is not None and value < self.lt
-
+            return any(bool(value == self.equals) for value in values)
+        for value in values:
+            if _is_nonfinite_number(value):
+                # NaN compares False against every threshold, so without
+                # this a NaN amount would slip past the rule entirely.
+                # Force the approval gate, which denies non-finite
+                # amounts outright.
+                return True
+            coerced = _coerce_amount(value)
+            if coerced is None:
+                # Present but unreadable as a number ("99999x", a dict,
+                # a list from an untyped/Any/str parameter): it cannot
+                # prove it is under the threshold, so require approval
+                # instead of waving it past the rule (#63).
+                # Present-but-None is the same: a tool may treat None
+                # as "no limit". Only an absent argument (handled
+                # above) and bool (never an amount, #61) do not match.
+                if isinstance(value, bool):
+                    continue
+                if self.gt is not None or self.lt is not None:
+                    return True
+                continue
+            # Magnitude binds for gt thresholds (#57): a -20000 refund
+            # is as consequential as +20000 and must not slip under a
+            # gt=5000 approval rule by sign alone.
+            if self.gt is not None and abs(coerced) > self.gt:
+                return True
+            if self.lt is not None and coerced < self.lt:
+                return True
+        return False
 
 def _to_epoch(value: datetime | float | int | None) -> float | None:
     """Normalise a timestamp to epoch seconds. Naive datetimes are UTC."""
@@ -167,7 +287,12 @@ def _to_epoch(value: datetime | float | int | None) -> float | None:
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
         return value.timestamp()
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:
+        # Huge finite epoch: inf, so freshness/expiry checks deny it
+        # instead of crashing the gate (#70).
+        return math.inf if value > 0 else -math.inf
 
 
 def _iso(epoch: float | None) -> str | None:
@@ -197,6 +322,22 @@ class Delegation:
     amount_argument: str | None = None
     expires_at: datetime | float | None = None
     granted_by: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.tools is not None:
+            # Bare string iterates characters and "*" then matches
+            # every tool: a config typo that failed open (#70).
+            object.__setattr__(
+                self, "tools",
+                validate_str_collection(self.tools, "Delegation.tools"),
+            )
+        if self.amount_argument is not None and (
+            not isinstance(self.amount_argument, str)
+            or not self.amount_argument.strip()
+        ):
+            raise ValueError(
+                "Delegation.amount_argument must be a non-empty string or None"
+            )
 
     def covers_tool(self, tool_name: str) -> bool:
         if self.tools is None:
@@ -245,8 +386,8 @@ class ApprovalDecision:
             if delegation.tools is not None:
                 attrs["approval.delegation_tools"] = ",".join(delegation.tools)
             if delegation.max_amount is not None:
-                attrs["approval.delegation_max_amount"] = float(
-                    delegation.max_amount
+                attrs["approval.delegation_max_amount"] = (
+                    _coerce_amount(delegation.max_amount) or 0.0
                 )
             expires = _iso(_to_epoch(delegation.expires_at))
             if expires is not None:
@@ -254,13 +395,6 @@ class ApprovalDecision:
             if delegation.granted_by is not None:
                 attrs["approval.delegation_granted_by"] = delegation.granted_by
         return attrs
-
-
-# Amount argument names auto-detected for delegation ceilings.
-_AMOUNT_ARGUMENTS = (
-    "amount", "amount_inr", "amount_usd", "amount_eur", "total_amount",
-    "total", "value", "price", "cost", "cost_usd",
-)
 
 
 class HumanApprovalGate:
@@ -314,7 +448,8 @@ class HumanApprovalGate:
         _clock: Callable[[], float] = time.time,
     ) -> None:
         if max_auth_age_seconds is not None and (
-            not math.isfinite(max_auth_age_seconds) or max_auth_age_seconds <= 0
+            _coerce_amount(max_auth_age_seconds) is None
+            or max_auth_age_seconds <= 0
         ):
             raise ValueError("max_auth_age_seconds must be positive or None")
         if auth_method_amount_threshold is not None:
@@ -329,8 +464,35 @@ class HumanApprovalGate:
                 raise ValueError(
                     "auth_method_amount_threshold must be finite and >= 0"
                 )
-        self.sensitive_patterns = sensitive_patterns or self.DEFAULT_SENSITIVE_PATTERNS
-        self.rules = rules or []
+        if sensitive_patterns is None:
+            self.sensitive_patterns = list(self.DEFAULT_SENSITIVE_PATTERNS)
+        else:
+            # Bare string would iterate characters as regexes (#70).
+            self.sensitive_patterns = list(validate_str_collection(
+                sensitive_patterns, "sensitive_patterns"
+            )) or list(self.DEFAULT_SENSITIVE_PATTERNS)
+            for pattern in self.sensitive_patterns:
+                try:
+                    re.compile(pattern)
+                except re.error as err:
+                    raise ValueError(
+                        f"sensitive_patterns entry {pattern!r} is not a "
+                        f"valid regex: {err}"
+                    ) from err
+        if rules is None:
+            self.rules = []
+        elif isinstance(rules, ApprovalRule) or isinstance(rules, (str, bytes)):
+            raise ValueError(
+                "rules must be a collection of ApprovalRule, "
+                "not a single rule/string"
+            )
+        else:
+            self.rules = list(rules)
+            for rule in self.rules:
+                if not isinstance(rule, ApprovalRule):
+                    raise ValueError(
+                        f"rules entries must be ApprovalRule, got {rule!r}"
+                    )
         self.max_auth_age_seconds = max_auth_age_seconds
         self.require_identity = require_identity
         self.allowed_auth_methods = _normalise_auth_methods(allowed_auth_methods)
@@ -391,13 +553,11 @@ class HumanApprovalGate:
         amount = self._call_amount(self.auth_method_amount_argument, arguments)
         if amount is not None:
             return abs(amount) > self.auth_method_amount_threshold
-        names = (
-            (self.auth_method_amount_argument,)
-            if self.auth_method_amount_argument
-            else _AMOUNT_ARGUMENTS
-        )
         return any(
-            name in arguments and arguments[name] is not None for name in names
+            value is not None
+            for _name, value in _amount_values(
+                arguments, self.auth_method_amount_argument
+            )
         )
 
     def request_approval(
@@ -529,8 +689,8 @@ class HumanApprovalGate:
         # A non-finite amount compares False against every ceiling and
         # threshold, so it can never be verified — deny it outright,
         # delegation or not.
-        for name in _AMOUNT_ARGUMENTS:
-            if name in arguments and self._is_nonfinite_amount(arguments[name]):
+        for name, value in _amount_values(arguments, None):
+            if self._is_nonfinite_amount(value):
                 deny(
                     f"amount argument '{name}' is not a finite number; "
                     "denying fail-closed"
@@ -622,20 +782,18 @@ class HumanApprovalGate:
     def _call_amount(
         amount_argument: str | None, arguments: dict[str, Any]
     ) -> float | None:
-        names = (amount_argument,) if amount_argument else _AMOUNT_ARGUMENTS
         amounts: list[float] = []
-        for name in names:
-            if name is None or name not in arguments:
-                continue
-            amount = _coerce_amount(arguments[name])
+        for _name, raw in _amount_values(arguments, amount_argument):
+            amount = _coerce_amount(raw)
             if amount is None:
                 return None
             amounts.append(amount)
         if not amounts:
             return None
         # Auto-detection can match several amount-like arguments (a
-        # small ``amount`` fee beside a large ``amount_inr`` principal).
-        # The ceiling must bind the largest of them by magnitude,
-        # never whichever name happens to be checked first, and a
-        # negative principal must not hide behind a small positive fee.
+        # small ``amount`` fee beside a large ``amount_inr`` principal,
+        # or one nested in a payment model, #70). The ceiling must
+        # bind the largest of them by magnitude, never whichever name
+        # happens to be checked first, and a negative principal must
+        # not hide behind a small positive fee.
         return max(amounts, key=abs)

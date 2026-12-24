@@ -86,6 +86,20 @@ outside delegation scope, amount above the delegation ceiling
 closed), authentication older than `max_auth_age_seconds`, and —
 with `require_identity=True` — approvals naming no approver.
 
+Amount detection looks inside nested dicts/models, not just
+top-level arguments: `payment={"amount": 9000}` binds rules,
+delegation ceilings and step-up thresholds, as do amount-like names
+(`refund_amount`, `grand_total`, `amount_cents`). Minor-unit fields
+compare raw — set the threshold in minor units
+(`ApprovalRule(..., "amount_cents", gt=500_000)` for ₹/$5,000.00).
+`ApprovalRule` arguments may also be dotted paths
+(`"payment.amount"`). A rule naming a tool outside `allowed_tools`,
+or an argument the registered tool does not have, warns at
+construction/registration instead of silently never matching, and
+bare-string policy collections (`Delegation(tools="refund_*")`,
+`allowed_tools="get_balance"`) raise instead of iterating
+characters (#70).
+
 Freshness is not strength: a fresh SMS OTP is still not a passkey.
 `allowed_auth_methods` ranks methods, optionally as step-up auth
 above `auth_method_amount_threshold` (amount auto-detected like the
@@ -250,9 +264,11 @@ commit. `audit_policy="fail_closed"` (default, on `Harness`,
 cannot be written — checked before execution, and mid-run write
 failures surface the same way; `audit_policy="best_effort"` logs a
 warning and executes anyway, accepting a missing audit record.
-Adapters render an audit failure to the agent as
-`DENIED by Airframe governance [audit_write_failed]: ...` instead of
-crashing the framework loop. `harness.flush()` fsyncs buffered
+Adapters render an audit failure to the agent instead of crashing
+the framework loop: `DENIED ... [audit_write_failed]` when the tool
+never ran, but `EXECUTED ... [audit_write_failed]: ... Do NOT retry`
+(with the result) when execution completed before the write failed —
+a plain refusal there invites a retry that double-executes (#70). `harness.flush()` fsyncs buffered
 spans; `harness.close()` flushes and closes (idempotent, no-op with
 `trace=False`; `Harness` is also a context manager).
 

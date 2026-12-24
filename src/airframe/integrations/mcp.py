@@ -25,6 +25,7 @@ from airframe.governance import (
     BudgetTracker,
     HumanApprovalGate,
 )
+from airframe.governance.errors import validate_str_collection
 from airframe.harness import (
     GovernanceDenied,
     Harness,
@@ -41,7 +42,11 @@ class GovernedMCPSession:
                  allowed_tools: list[str] | None = None) -> None:
         self._session = session
         self._harness = harness
-        self._allowed = None if allowed_tools is None else set(allowed_tools)
+        self._allowed = (
+            None if allowed_tools is None else set(
+                validate_str_collection(allowed_tools, "allowed_tools")
+            )
+        )
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._session, item)

@@ -169,7 +169,14 @@ implemented in `BudgetTracker` (`governance/budget.py`) and the
    defeat TTL reclaim. Past the deadline the sweep reclaims the
    hold; a worker that later finishes still settles (late
    reconcile commits actuals, late refund no-ops), so the
-   overspend window is bounded by the deadline. Only explicit
+   overspend window is bounded by the deadline — precisely:
+   at most the sum of the estimates of calls that outlive their
+   pin deadline and then settle, since each such hold may have
+   been re-reserved meanwhile. That residual is inherent to
+   reclaiming hung workers (the alternative, never reclaiming,
+   is the permanent lockout above); sizing `pin_ttl_seconds`
+   above real execution windows keeps the set empty in
+   practice. Only explicit
    `reservation_ttl_seconds=None` with no `pin_ttl_seconds`
    leaves a pinned hold unbounded — an operator choice, not a
    default. Long-running tools should size
@@ -191,6 +198,7 @@ implemented in `BudgetTracker` (`governance/budget.py`) and the
 | Success | Reconcile estimate |
 | Never executed (allowlist/validation/approval/budget denial) | Refund |
 | Executed and raised (incl. charge-then-timeout, stall trip) | **Book the estimate** — outcome unknown |
+| Executed, raised `NoSideEffectError` (tool attests rejection before any side effect) | Refund — outcome known; still counts toward the stall breaker |
 | Cancelled before execution / during approval | Refund |
 | Cancelled mid-execution (async) | Book the estimate — outcome unknown |
 | Cancelled, sync worker still running | Hold kept (pinned, bounded §7.1.4); settle on worker outcome — success or failure both book, a never-awaited coroutine refunds |

@@ -462,6 +462,24 @@ class BudgetExceededError(GovernanceError):
     pass
 
 
+class NoSideEffectError(ValueError):
+    """Tool-declared failure before any side effect (#70 round 7).
+
+    A tool that validates its input and rejects it *before*
+    charging/writing anything raises this instead of a plain
+    ``ValueError``: the budget reservation is refunded instead of
+    booking the estimated spend. The distinction cannot be
+    inferred safely from the exception type alone — a plain
+    ``ValueError`` may equally be raised parsing a response
+    *after* a charge (charge-then-timeout), so undeclared
+    executed failures still book the estimate (unknown outcome).
+    Only raise this when no side effect has happened and none
+    will: it is the tool's own attestation, like an idempotency
+    guarantee.
+    """
+    pass
+
+
 class StallDetectedError(GovernanceError):
     """Raised when an agent is caught in an infinite loop or repetitive failure pattern.
 
@@ -476,10 +494,14 @@ class StallDetectedError(GovernanceError):
         *,
         executed: bool = False,
         tool_name: str | None = None,
+        no_side_effect: bool = False,
     ) -> None:
         super().__init__(message)
         self.executed = executed
         self.tool_name = tool_name
+        # The executed failure declared NoSideEffectError: budget
+        # refunds and adapters must not warn of a standing effect.
+        self.no_side_effect = no_side_effect
 
 
 class ApprovalRejectedError(GovernanceError):
@@ -525,6 +547,7 @@ class GovernanceDenied(GovernanceError):
         kind: DenialReason | None = None,
         trace_id: str | None = None,
         executed: bool = False,
+        no_side_effect: bool = False,
     ) -> None:
         super().__init__(message)
         # One denial type: kind (alias reason_code), reason, trace_id.
@@ -539,3 +562,6 @@ class GovernanceDenied(GovernanceError):
         # True when the tool ran and failed: not a pre-execution
         # denial, whatever the kind says.
         self.executed = executed
+        # Tool attested NoSideEffectError: ran, rejected its input,
+        # nothing happened — budget refunded, retry is safe.
+        self.no_side_effect = no_side_effect

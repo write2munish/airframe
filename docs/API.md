@@ -161,7 +161,13 @@ Settlement follows outcome knowledge, not success: a call that
 never executed (denial, approval rejection) refunds; a tool that
 ran and raised books the estimated spend — its outcome is unknown
 (charge-then-timeout may have spent real money), and refunding
-would understate spend and fund a blind retry. The same applies
+would understate spend and fund a blind retry. The one exception
+is a tool that attests it rejected its input before any side
+effect by raising `NoSideEffectError` (exported top-level): that
+reservation refunds. The distinction cannot be inferred from the
+exception type alone — a plain `ValueError` may be raised parsing
+a response after a charge — so only the tool's own attestation
+counts, and it still records toward the stall breaker. The same applies
 to cancellation mid-execution and to a sync worker still running
 after cancellation: its hold is kept and settled when the worker
 outcome is known. `record_usage` respects active reservations, and a
@@ -195,7 +201,14 @@ cannot be killed) cannot lock budget permanently; past the
 deadline the sweep reclaims the hold, and a worker that later
 finishes still settles (late reconcile commits actuals). Only
 with expiry explicitly disabled (`reservation_ttl_seconds=None`
-and no `pin_ttl_seconds`) is a pinned hold unbounded.
+and no `pin_ttl_seconds`) is a pinned hold unbounded. Residual,
+bounded: a call that finishes after its pin deadline can still
+overspend, because its reclaimed hold may have been re-reserved
+by another call meanwhile. The overspend is at most the sum of
+the estimates of calls that outlived their pin deadline — size
+`pin_ttl_seconds` above real execution windows to keep that set
+empty in practice; no design can both reclaim a hung worker's
+budget and guarantee its late actuals fit.
 `budget.sweep_expired()` forces a sweep and returns what it released.
 See
 [ADR 0002](adr/0002-budget-concurrency-model.md) and
@@ -416,12 +429,16 @@ result = await session.call_tool("refund_payment", {...})
 ```
 
 Under `allowed_tools=ALLOW_ALL_TOOLS`, names are registered as
-they are first called, bounded by a registration cap
-(`max_registered_tools=256`, shared across sessions on one
-harness): invented names past the cap deny without registering
-or forwarding, so name spam cannot grow the registry without
-bound. Explicit allowlists are operator-sized and uncapped —
-prefer one for large servers. Invalid tool names (empty,
+they are first called. If the session exposes `list_tools`
+(the official SDK does; pagination is followed), a name the
+server does not offer denies without consuming a registration
+slot or reaching the server. Registrations are an LRU cache
+bounded by `max_registered_tools=256` (shared across sessions
+on one harness): registering a new name evicts the
+least-recently-used idle registration, so invented names cannot
+grow the registry without bound *or* permanently lock out a
+real tool. Explicit allowlists are operator-sized and uncapped
+— prefer one for large servers. Invalid tool names (empty,
 overlong, control characters) deny without registering.
 
 Example: [`examples/mcp_governance.py`](../examples/mcp_governance.py).

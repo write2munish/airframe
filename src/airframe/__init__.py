@@ -24,6 +24,7 @@ from airframe.governance import (
     DenialReason,
     GovernanceError,
     HumanApprovalGate,
+    NoSideEffectError,
     StallDetectedError,
     StallDetector,
 )
@@ -72,6 +73,7 @@ __all__ = [
     "GuardViolationError",
     "Harness",
     "HumanApprovalGate",
+    "NoSideEffectError",
     "JudgeRubric",
     "KeywordSensor",
     "ModelJudgeSensor",

@@ -62,8 +62,9 @@ All notable changes to Airframe are documented here. The format follows
     (ADR 0003): policy denials never count, alternating tools no
     longer share a streak, `reset(tool_name)` scopes the reset.
   - MCP `ALLOW_ALL_TOOLS` registration cap
-    (`max_registered_tools=256`): invented names past the cap
-    deny; invalid tool names deny without registering.
+    (`max_registered_tools=256`): an LRU cache validated against
+    the server's `list_tools` when available (round 7);
+    invalid tool names deny without registering.
   - `GovernanceDenied` is a `GovernanceError`; adapters render
     `EXECUTED ...` (not `DENIED`) for executed failures and MCP
     executed-but-unaudited success is `isError: False`;
@@ -79,6 +80,28 @@ All notable changes to Airframe are documented here. The format follows
     open in #65 (workflow-file edit).
 
 ### Fixed
+- Reviewer round 7 (#70): MCP `ALLOW_ALL_TOOLS` registration cap
+  could be exhausted by invented names, permanently locking out
+  real tools until restart — names the server does not offer
+  (per `list_tools`, pagination followed) now deny without
+  consuming a slot, and registrations are an LRU cache
+  (`max_registered_tools`) evicting idle names instead of
+  refusing new ones. Benign fields (`total_pages`,
+  `total_items`, `minor_version`, `max_value`, `default_value`,
+  `sum_of_squares`, bare `sum`/`align`) no longer auto-detect as
+  amounts and trip ceilings/step-up; explicitly named
+  `amount_argument`/rule arguments are unaffected. A tool that
+  attests rejection before any side effect via the new
+  `NoSideEffectError` refunds its budget reservation instead of
+  booking the estimate (undeclared executed failures still book
+  — outcome unknown). `Harness(tracer=False, trace=False)` and
+  the adapter equivalent no longer raise when the deprecated
+  alias agrees. Pin-deadline residual documented: overspend is
+  bounded by the sum of estimates of calls outliving their pin
+  deadline (ADR 0002 §7.1.4). Adversarial invariant/fuzz suite
+  added (seeded, no new dependency): random nested/huge/unicode
+  payloads assert never-fail-open, no raw crashes, budget and
+  breaker/MCP-cap availability invariants.
 - Reviewer final round (#70), bug fixes only: cancellation /
   KeyboardInterrupt / stall are never masked as audit-write
   failures (`task.cancelled()` stays true); sync tools and sync

@@ -237,11 +237,25 @@ def _optional_str(value: Any, field: str) -> str | None:
 
 
 # Amount argument names auto-detected for delegation ceilings / step-up.
+# Strong tokens bind wherever they appear. Weak tokens (``total``,
+# ``sum``, ``value``, ``minor``) bind only in money-shaped positions
+# (see ``_is_amount_key``): ``total_pages``, ``sum_of_squares``,
+# ``max_value`` and ``minor_version`` are benign fields that tripped
+# ceilings/step-up and denied legitimate calls (#70 round 7).
 _AMOUNT_TOKENS = frozenset({
-    "amount", "total", "subtotal", "subtotals", "sum", "price",
-    "cost", "value", "fee", "fees", "amt",
+    "amount", "subtotal", "subtotals", "price",
+    "cost", "fee", "fees", "amt",
     "payout", "payouts", "principal", "charge", "charges",
-    "cents", "paise", "pence", "minor", "withdrawal", "withdrawals",
+    "cents", "paise", "pence", "withdrawal", "withdrawals",
+})
+# A name ending in one of these counts/describes things, not money,
+# whatever amount-ish token precedes it.
+_NON_AMOUNT_ENDINGS = frozenset({
+    "page", "pages", "item", "items", "version", "versions",
+    "square", "squares", "align", "alignment", "line", "lines",
+    "row", "rows", "record", "records", "entry", "entries",
+    "result", "results", "element", "elements", "node", "nodes",
+    "char", "chars", "character", "characters", "word", "words",
 })
 # A name ENDING in one of these is metadata about money, not
 # money: ``price_id`` / ``total_count`` / ``amount_type`` /
@@ -285,6 +299,13 @@ def _is_amount_key(name: str) -> bool:
         return False
     if len(tokens) >= 2 and tokens[-1] in _NON_AMOUNT_TOKENS:
         return False
+    if len(tokens) >= 2 and tokens[-1] in _NON_AMOUNT_ENDINGS:
+        # total_pages / total_items / minor_version /
+        # sum_of_squares: counts and descriptors, not money (#70
+        # round 7). A bare ``align`` is likewise not an amount.
+        return False
+    if tokens == ["align"] or tokens == ["sum"]:
+        return False
     if (
         tokens[-1] in _NON_AMOUNT_SUFFIX_TOKENS
         and "per" not in tokens
@@ -296,6 +317,45 @@ def _is_amount_key(name: str) -> bool:
         return False
     if any(t in _AMOUNT_TOKENS for t in tokens):
         return True
+    if "total" in tokens:
+        # grand_total / order_total / total_amount ARE money;
+        # total_pages / total_distance are not: ``total`` binds
+        # as a suffix, or before an amount/currency token.
+        if tokens[-1] == "total":
+            return True
+        idx = tokens.index("total")
+        return idx + 1 < len(tokens) and (
+            tokens[idx + 1] in _AMOUNT_TOKENS
+            or tokens[idx + 1] in _CURRENCY_TOKENS
+            or tokens[idx + 1] in ("value", "sum")
+        )
+    if "sum" in tokens:
+        # withdrawal_sum / payment_sum ARE money; bare ``sum`` and
+        # sum_of_squares are arithmetic, not a payment amount.
+        if tokens[-1] == "sum" and len(tokens) >= 2:
+            return True
+        idx = tokens.index("sum")
+        return idx + 1 < len(tokens) and (
+            tokens[idx + 1] in _AMOUNT_TOKENS
+            or tokens[idx + 1] in _CURRENCY_TOKENS
+            or tokens[idx + 1] == "value"
+        )
+    if "minor" in tokens:
+        # amount_in_minor_units (strong token above) / minor_units
+        # ARE money; minor_version is not.
+        return "unit" in tokens or "units" in tokens
+    if "value" in tokens:
+        # transfer_value / bare ``value`` can be money; max_value /
+        # min_value / default_value are configuration bounds.
+        if tokens[-1] == "value" and tokens[0] not in (
+            "max", "min", "default",
+        ):
+            return True
+        idx = tokens.index("value")
+        return idx + 1 < len(tokens) and (
+            tokens[idx + 1] in _AMOUNT_TOKENS
+            or tokens[idx + 1] in _CURRENCY_TOKENS
+        )
     return len(tokens) >= 2 and tokens[-1] in _CURRENCY_TOKENS
 
 

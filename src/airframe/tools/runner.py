@@ -19,6 +19,7 @@ from airframe.governance import (
     BudgetExceededError,
     DenialReason,
     HumanApprovalGate,
+    NoSideEffectError,
     StallDetectedError,
     StallDetector,
 )
@@ -61,6 +62,9 @@ class ToolExecutionResult(BaseModel):
     # True when the tool actually ran (success or execution error):
     # adapters must render EXECUTED, not a refusal (#70 r3).
     executed: bool = False
+    # Tool attested NoSideEffectError: ran but rejected its input
+    # before any side effect, so budget refunds (#70 round 7).
+    no_side_effect: bool = False
 
 
 class ToolRunner:
@@ -158,6 +162,7 @@ class ToolRunner:
         error_message: str | None,
         executed: bool,
         tool_name: str,
+        no_side_effect: bool = False,
     ) -> None:
         if self.stall_detector is None:
             return
@@ -169,6 +174,7 @@ class ToolRunner:
         except StallDetectedError as err:
             err.executed = executed
             err.tool_name = tool_name
+            err.no_side_effect = no_side_effect
             raise
 
     async def execute(
@@ -538,9 +544,17 @@ class ToolRunner:
             err_str = redact_argument_values(
                 f"{type(exec_err).__name__}: {exec_err}", call_kwargs
             )
+            # Only the tool's own NoSideEffectError attestation
+            # distinguishes bad-input-before-effect from
+            # charge-then-timeout; every other executed failure
+            # keeps the unknown-outcome treatment (#70 round 7).
+            # It still records toward the stall breaker: refunding
+            # budget must not remove the loop brake.
+            no_side_effect = isinstance(exec_err, NoSideEffectError)
             self._record_stall(
                 canonical_sig, success=False, error_message=err_str,
                 executed=True, tool_name=tool_name,
+                no_side_effect=no_side_effect,
             )
             return ToolExecutionResult(
                 tool_name=tool_name,
@@ -550,4 +564,5 @@ class ToolRunner:
                 reason_code=DenialReason.EXECUTION_ERROR,
                 arguments=call_kwargs,
                 executed=True,
+                no_side_effect=no_side_effect,
             )

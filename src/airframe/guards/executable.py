@@ -156,8 +156,17 @@ class ExecutableGuard(Generic[T]):
     def check_bounds(self, raw_text: str) -> None:
         """Validate raw text against physical payload bounds."""
         raw_text = self._as_text(raw_text)
-        # 1. Byte size check
-        byte_len = len(raw_text.encode("utf-8"))
+        # 1. Byte size check. A lone surrogate (agent-supplied
+        # "\ud800") is not encodable UTF-8: fail closed as a guard
+        # violation, never a raw UnicodeEncodeError (#70 round 6).
+        try:
+            byte_len = len(raw_text.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise GuardViolationError(
+                guard_name="PayloadBounds.Encoding",
+                message="Payload is not valid UTF-8 text (lone surrogate).",
+                details={"encoding_error": str(exc)},
+            ) from exc
         if self.bounds.max_bytes is not None and byte_len > self.bounds.max_bytes:
             raise GuardViolationError(
                 guard_name="PayloadBounds.MaxBytes",

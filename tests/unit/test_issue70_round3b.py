@@ -62,11 +62,14 @@ async def test_schema_sensor_instance_bounds_checked() -> None:
 
 
 def test_stall_alternating_and_varying() -> None:
+    # Per-tool scope (#70 round 6): alternating tools do not share
+    # a streak; varying arguments on one tool still trip it.
     detector = StallDetector(stall_threshold=3)
     detector.record_attempt("a:1", success=False)
     detector.record_attempt("b:1", success=False)
+    detector.record_attempt("a:2", success=False)
     with pytest.raises(Exception, match="stalled"):
-        detector.record_attempt("a:2", success=False)
+        detector.record_attempt("a:3", success=False)
     detector2 = StallDetector(stall_threshold=3)
     detector2.record_attempt("t:1", success=False)
     detector2.record_attempt("t:2", success=False)

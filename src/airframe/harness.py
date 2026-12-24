@@ -447,6 +447,10 @@ class Harness:
             raise ValueError("estimated_cost_usd must be finite and >= 0")
         self.registry = ToolRegistry()
         self._approval_required_tools: set[str] = set()
+        # (id(original), tool_name) -> (original, governed): wrapping
+        # the same original twice returns the governed callable
+        # instead of raising duplicate-registration (#70 round 6).
+        self._wrapped: dict[tuple[int, str], tuple[Any, Any]] = {}
         self._rule_warned: set[tuple[str, str]] = set()
         if tracer is not None:
             warnings.warn(
@@ -473,12 +477,11 @@ class Harness:
                 "trace must be True, False, or an AirframeTracer"
             )
         self.tracer = resolved_tracer
-        self.audit_policy = validate_audit_policy(audit_policy)
-        # Failed-tool budget: a tool that ran and raised refunds
-        # its reservation. Charge-then-timeout tools may have spent
-        # real money before failing; that residual is documented in
-        # docs/API.md (reconcile actuals via BudgetTracker directly
-        # if your tools report spend on failure).
+        self._audit_policy = validate_audit_policy(audit_policy)
+        # Failed-tool budget: a tool that ran and raised books the
+        # estimated spend (unknown outcome — charge-then-timeout
+        # may have spent real money); only calls that never
+        # executed refund. See _settle_reservation.
         self.runner = ToolRunner(
             registry=self.registry,
             allowed_tools=allowed_tools,
@@ -494,6 +497,23 @@ class Harness:
             # So reservation-expiry events land in the same audit trace.
             budget.tracer = resolved_tracer
         self.estimated_cost_usd = estimated_cost_usd
+
+    @property
+    def audit_policy(self) -> AuditPolicy:
+        runner = self.__dict__.get("runner")
+        return runner.audit_policy if runner is not None else self._audit_policy
+
+    @audit_policy.setter
+    def audit_policy(self, value: AuditPolicy) -> None:
+        # Validated and propagated to the runner: assigning
+        # harness.audit_policy used to change only the harness copy
+        # (runner kept the old policy), and "bogus" was accepted
+        # (#70 round 6).
+        validated = validate_audit_policy(value)
+        self._audit_policy = validated
+        runner = self.__dict__.get("runner")
+        if runner is not None:
+            runner.audit_policy = validated
 
     def _warn_rule_argument_typos(
         self,
@@ -620,6 +640,17 @@ class Harness:
                 DenialReason.BUDGET_EXCEEDED,
                 f"Cost budget exceeded: estimated ${self.estimated_cost_usd:.4f} "
                 f"> remaining ${self.budget.remaining_cost_usd:.4f}.",
+            )
+        detector = self.runner.stall_detector
+        if detector is not None and detector.is_open_for(name):
+            # Parity with call(): an open breaker denies, so the
+            # dry run must not report allowed=True (#70 round 6).
+            # is_open_for is pure — it does not claim the trial.
+            return deny(
+                DenialReason.STALL_DETECTED,
+                f"Circuit open for tool '{name}' after consecutive "
+                f"executed failures; denying until cooldown elapses "
+                f"or reset().",
             )
         gate = self.runner.approval_gate
         if name in self._approval_required_tools or gate.requires_approval(
@@ -770,6 +801,13 @@ class Harness:
                     )
 
                 pending.add_done_callback(_settle_pending)
+            elif isinstance(err, StallDetectedError) and err.executed:
+                # Executed failure that tripped the breaker: unknown
+                # outcome, book the estimated spend like any other
+                # executed failure.
+                self._settle_reservation(
+                    reservation, executed=True, success=False
+                )
             elif getattr(err, "_airframe_executed_started", False) \
                     and isinstance(
                         err, (asyncio.CancelledError, KeyboardInterrupt)
@@ -813,7 +851,10 @@ class Harness:
         """
         if self.budget is None or reservation is None:
             return
-        charge = success
+        # Executed = unknown outcome on failure: book the estimate
+        # rather than refunding spend that may have happened
+        # (charge-then-timeout). Never-executed calls refund.
+        charge = executed
         try:
             if charge:
                 self.budget.reconcile(
@@ -858,6 +899,10 @@ class Harness:
         if already is self:
             # Wrapping twice double-governs (double approval,
             # double budget reserve): return the governed callable.
+            if requires_approval:
+                self._approval_required_tools.add(
+                    name or getattr(func, "__name__", type(func).__name__)
+                )
             return func
         if already is not None:
             raise ValueError(
@@ -865,6 +910,13 @@ class Harness:
                 "wrap the original function instead"
             )
         tool_name = name or getattr(func, "__name__", type(func).__name__)
+        cached = self._wrapped.get((id(func), tool_name))
+        if cached is not None and cached[0] is func:
+            # wrap(original) twice: same governed callable, no
+            # duplicate-registration error (#70 round 6).
+            if requires_approval:
+                self._approval_required_tools.add(tool_name)
+            return cast("Callable[_P, _R]", cached[1])
         self.registry.register(func, name=tool_name)
         self._warn_rule_argument_typos(tool_name)
         if requires_approval:
@@ -893,6 +945,7 @@ class Harness:
                 return await self.call(tool_name, bind(args, kwargs))
 
             async_governed._airframe_governed_by = self  # type: ignore[attr-defined]
+            self._wrapped[(id(func), tool_name)] = (func, async_governed)
             return cast("Callable[_P, _R]", async_governed)
 
         @functools.wraps(func)
@@ -900,6 +953,7 @@ class Harness:
             return run_sync(lambda: self.call(tool_name, bind(args, kwargs)))
 
         governed._airframe_governed_by = self  # type: ignore[attr-defined]
+        self._wrapped[(id(func), tool_name)] = (func, governed)
         return cast("Callable[_P, _R]", governed)
 
     # Adapter constructors: mount this same harness (one policy, one

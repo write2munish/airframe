@@ -77,38 +77,78 @@ class ToolRunner:
         approval_required_tools: set[str] | None = None,
         audit_policy: AuditPolicy = "fail_closed",
     ) -> None:
-        self.audit_policy = validate_audit_policy(audit_policy)
+        self._audit_policy: AuditPolicy = validate_audit_policy(
+            audit_policy
+        )
         self.registry = registry
         # Fail closed: None and [] both deny everything. Allow every
         # registered tool only via the explicit ALLOW_ALL_TOOLS.
-        self.allowed_tools: list[str] | _AllowAllTools
-        if allowed_tools is None:
-            self.allowed_tools = []
-        elif isinstance(allowed_tools, _AllowAllTools):
-            self.allowed_tools = allowed_tools
-        else:
-            # Bare string/tuple/set normalised or rejected (#70): a
-            # non-list previously read as "no allowlist" in execute.
-            self.allowed_tools = list(validate_str_collection(
-                allowed_tools, "allowed_tools"
-            ))
+        self._allowed_tools: list[str] | _AllowAllTools = []
+        self.allowed_tools = allowed_tools  # validated by setter
         if approval_required_tools is None:
-            self.approval_required_tools = set()
+            self._approval_required_tools: set[str] = set()
         elif isinstance(approval_required_tools, set):
             # Keep identity: Harness adds requires_approval tools to
             # this same set after construction.
             validate_str_collection(
                 approval_required_tools, "approval_required_tools"
             )
-            self.approval_required_tools = approval_required_tools
+            self._approval_required_tools = approval_required_tools
         else:
-            self.approval_required_tools = set(validate_str_collection(
+            self._approval_required_tools = set(validate_str_collection(
                 approval_required_tools, "approval_required_tools"
             ))
         self.approval_gate = approval_gate or HumanApprovalGate()
         self.stall_detector = stall_detector
         self.approval_callback = approval_callback
         self.tracer = tracer
+
+    @property
+    def audit_policy(self) -> AuditPolicy:
+        return self._audit_policy
+
+    @audit_policy.setter
+    def audit_policy(self, value: AuditPolicy) -> None:
+        # Assignment is validated too: runner.audit_policy = "bogus"
+        # used to be accepted and then compared unequal to both
+        # policies downstream (#70 round 6).
+        self._audit_policy = validate_audit_policy(value)
+
+    @property
+    def allowed_tools(self) -> list[str] | _AllowAllTools:
+        # A copy: mutating the returned list (append a tool) must
+        # not widen the live allowlist (#70 round 6).
+        if isinstance(self._allowed_tools, _AllowAllTools):
+            return self._allowed_tools
+        return list(self._allowed_tools)
+
+    @allowed_tools.setter
+    def allowed_tools(
+        self, value: list[str] | _AllowAllTools | None
+    ) -> None:
+        if value is None:
+            self._allowed_tools = []
+        elif isinstance(value, _AllowAllTools):
+            self._allowed_tools = value
+        else:
+            # Bare string/tuple/set normalised or rejected (#70): a
+            # non-list previously read as "no allowlist" in execute.
+            self._allowed_tools = list(validate_str_collection(
+                value, "allowed_tools"
+            ))
+
+    @property
+    def approval_required_tools(self) -> set[str]:
+        # A copy: removing a tool from the returned set must not
+        # drop its approval requirement. Harness shares the
+        # internal set by identity at construction.
+        return set(self._approval_required_tools)
+
+    @approval_required_tools.setter
+    def approval_required_tools(self, value: Any) -> None:
+        self._approval_required_tools = set(validate_str_collection(
+            value, "approval_required_tools"
+        ))
 
     def _record_stall(
         self,
@@ -123,7 +163,8 @@ class ToolRunner:
             return
         try:
             self.stall_detector.record_attempt(
-                canonical_sig, success=success, error_message=error_message
+                canonical_sig, success=success,
+                error_message=error_message, tool_name=tool_name,
             )
         except StallDetectedError as err:
             err.executed = executed
@@ -296,17 +337,24 @@ class ToolRunner:
         ).hexdigest()
         start_t = time.perf_counter()
 
-        # 0. Open stall breaker denies before anything executes:
-        # raising only after each executed failure never stopped
-        # the loop (#70).
+        # 0. Open stall breaker for THIS tool denies before it
+        # executes again: raising only after each executed failure
+        # never stopped the loop (#70). Per-tool scope + cooldown/
+        # half-open trial (#70 round 6): other tools are unaffected.
         if self.stall_detector is not None:
             try:
-                self.stall_detector.check()
+                self.stall_detector.check(tool_name, claim_trial=True)
             except StallDetectedError as err:
                 err.executed = False
                 err.tool_name = tool_name
                 raise
 
+        # Policy denials below (allowlist / not-found / validation /
+        # approval / budget) never record toward the stall breaker:
+        # counting them let junk non-allowlisted calls open the
+        # breaker and lock out healthy tools (#70 round 6). Only
+        # executed outcomes record, success or failure.
+        #
         # 1. Allowlist before lookup, matching Harness.check():
         # a non-allowlisted name is NOT_ALLOWLISTED whether or not
         # it happens to be registered (and registry contents are
@@ -316,10 +364,6 @@ class ToolRunner:
             err_msg = (
                 f"Disallowed tool '{tool_name}' invoked. "
                 f"Allowed: {list(effective_allowed)}"
-            )
-            self._record_stall(
-                canonical_sig, success=False, error_message=err_msg,
-                executed=False, tool_name=tool_name,
             )
             return ToolExecutionResult(
                 tool_name=tool_name,
@@ -335,10 +379,6 @@ class ToolRunner:
             reg_tool = self.registry.get(tool_name)
         except ToolNotFoundError as err:
             err_msg = str(err)
-            self._record_stall(
-                canonical_sig, success=False, error_message=err_msg,
-                executed=False, tool_name=tool_name,
-            )
             return ToolExecutionResult(
                 tool_name=tool_name,
                 success=False,
@@ -357,11 +397,6 @@ class ToolRunner:
         )
         sensor_res = await validator.evaluate({"tool_name": tool_name, "arguments": args})
         if not sensor_res.passed:
-            self._record_stall(
-                canonical_sig, success=False,
-                error_message=sensor_res.message,
-                executed=False, tool_name=tool_name,
-            )
             return ToolExecutionResult(
                 tool_name=tool_name,
                 success=False,
@@ -392,7 +427,7 @@ class ToolRunner:
             )
 
         # 4. Human-in-the-Loop approval gate check for destructive operations
-        if tool_name in self.approval_required_tools or (
+        if tool_name in self._approval_required_tools or (
             self.approval_gate.requires_approval(tool_name, call_kwargs)
         ):
             # Built only when approval is actually required: it

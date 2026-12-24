@@ -84,6 +84,13 @@ def denial_text(err: BaseException) -> str:
     ran reads DENIED.
     """
     if isinstance(err, GovernanceDenied):
+        if err.executed and err.no_side_effect:
+            return (
+                f"EXECUTED by Airframe governance [{err.kind.value}]: "
+                f"the tool '{err.tool}' ran and rejected the call "
+                f"before any side effect: {err}. Nothing happened; "
+                f"correct the input before retrying."
+            )
         if err.executed:
             return (
                 f"EXECUTED by Airframe governance [{err.kind.value}]: "
@@ -97,6 +104,14 @@ def denial_text(err: BaseException) -> str:
             f"{safe_str(err)[:1000]}"
         )
     if isinstance(err, StallDetectedError):
+        if err.executed and err.no_side_effect:
+            return (
+                f"EXECUTED by Airframe governance "
+                f"[{DenialReason.STALL_DETECTED.value}]: {err} "
+                f"The tool reported no side effect; nothing "
+                f"happened, but the breaker is open — do not retry "
+                f"until it cools down."
+            )
         if err.executed:
             return (
                 f"EXECUTED by Airframe governance "
@@ -159,7 +174,14 @@ def resolve_adapter_trace(
             "(True, False, or an AirframeTracer)",
             DeprecationWarning, stacklevel=3,
         )
-        if trace is not None:
+        if trace is not None and not (
+            trace is tracer
+            or (trace is False and tracer is False)
+            or (trace is True and tracer is not False)
+        ):
+            # Agreeing duplicates (trace=False + tracer=False, the
+            # same tracer instance, trace=True + a tracer) are not
+            # a conflict (#70 round 7 nit).
             raise ValueError(
                 "pass only one of trace= and tracer= (deprecated alias)"
             )
@@ -461,7 +483,7 @@ class Harness:
             alias = None if tracer is False else tracer
             if trace is not None and trace is not alias and not (
                 trace is True and alias is not None
-            ):
+            ) and not (trace is False and tracer is False):
                 raise ValueError(
                     "pass only one of trace= and tracer= (deprecated alias)"
                 )
@@ -757,6 +779,10 @@ class Harness:
                     err.result is not None and err.result.executed
                 ),
                 success=bool(err.result is not None and err.result.success),
+                no_side_effect=bool(
+                    err.result is not None
+                    and getattr(err.result, "no_side_effect", False)
+                ),
             )
             raise
         except ApprovalRejectedError as err:
@@ -806,7 +832,8 @@ class Harness:
                 # outcome, book the estimated spend like any other
                 # executed failure.
                 self._settle_reservation(
-                    reservation, executed=True, success=False
+                    reservation, executed=True, success=False,
+                    no_side_effect=err.no_side_effect,
                 )
             elif getattr(err, "_airframe_executed_started", False) \
                     and isinstance(
@@ -823,7 +850,8 @@ class Harness:
             raise
         if not result.success:
             self._settle_reservation(
-                reservation, executed=result.executed, success=False
+                reservation, executed=result.executed, success=False,
+                no_side_effect=result.no_side_effect,
             )
             raise GovernanceDenied(
                 result.error or "denied",
@@ -832,6 +860,7 @@ class Harness:
                 arguments=arguments,
                 trace_id=self.tracer.trace_id if self.tracer else None,
                 executed=result.executed,
+                no_side_effect=result.no_side_effect,
             )
         self._settle_reservation(
             reservation, executed=True, success=True
@@ -839,7 +868,8 @@ class Harness:
         return result.output
 
     def _settle_reservation(
-        self, reservation: Any, *, executed: bool, success: bool
+        self, reservation: Any, *, executed: bool, success: bool,
+        no_side_effect: bool = False,
     ) -> None:
         """Reconcile/refund without ever losing the call's outcome.
 
@@ -853,8 +883,10 @@ class Harness:
             return
         # Executed = unknown outcome on failure: book the estimate
         # rather than refunding spend that may have happened
-        # (charge-then-timeout). Never-executed calls refund.
-        charge = executed
+        # (charge-then-timeout). Never-executed calls refund, as
+        # do executed calls whose tool attested NoSideEffectError
+        # (bad input rejected before any effect, #70 round 7).
+        charge = executed and not no_side_effect
         try:
             if charge:
                 self.budget.reconcile(
@@ -909,7 +941,7 @@ class Harness:
                 "callable is already governed by another Harness; "
                 "wrap the original function instead"
             )
-        tool_name = name or getattr(func, "__name__", type(func).__name__)
+        tool_name: str = name or getattr(func, "__name__", type(func).__name__)
         cached = self._wrapped.get((id(func), tool_name))
         if cached is not None and cached[0] is func:
             # wrap(original) twice: same governed callable, no
@@ -930,7 +962,18 @@ class Harness:
         )
 
         def bind(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
-            bound = signature.bind_partial(*args, **kwargs)
+            try:
+                bound = signature.bind_partial(*args, **kwargs)
+            except TypeError as err:
+                # Unexpected keyword / excess positional / duplicate
+                # value: a typed validation denial, not a raw
+                # TypeError escaping the governed wrapper (#70 r7,
+                # found by the adversarial invariant suite).
+                raise GovernanceDenied(
+                    f"invalid arguments for tool '{tool_name}': {err}",
+                    kind=DenialReason.VALIDATION_ERROR,
+                    tool=tool_name, arguments=kwargs,
+                ) from err
             bound.apply_defaults()
             arguments = dict(bound.arguments)
             if var_keyword is not None:

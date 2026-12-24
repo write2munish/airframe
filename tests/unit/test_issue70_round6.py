@@ -264,15 +264,18 @@ async def test_mcp_allow_all_registration_capped() -> None:
     for i in range(3):
         assert await governed.call_tool(f"tool_{i}", {}) == {
             "name": f"tool_{i}"}
+    # No list_tools on this session: registrations are an LRU
+    # cache (round 7), so invented names evict idle registrations
+    # instead of being refused — the registry stays bounded and
+    # a real tool is never locked out until restart.
     for i in range(3, 50):
-        result = await governed.call_tool(f"invented_{i}", {})
-        text = result["content"][0]["text"] \
-            if isinstance(result, dict) else result.content[0].text
-        assert "DENIED" in text and "cap" in text
+        assert await governed.call_tool(f"invented_{i}", {}) == {
+            "name": f"invented_{i}"}
     registry = governed._harness.registry
     assert len([n for n in registry._tools]) == 3
-    # Already-registered names still work past the cap.
+    # Evicted names re-register on their next call.
     assert await governed.call_tool("tool_0", {}) == {"name": "tool_0"}
+    assert len([n for n in registry._tools]) == 3
 
 
 async def test_mcp_invalid_tool_names_denied_not_registered() -> None:

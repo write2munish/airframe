@@ -16,6 +16,9 @@ instead of executing.
 from __future__ import annotations
 
 import copy as _copy
+import inspect
+import logging
+from collections import OrderedDict
 from typing import Any, Callable, Literal
 
 from airframe.governance import (
@@ -43,14 +46,25 @@ from airframe.harness import (
 )
 from airframe.telemetry import AirframeTracer
 
-#: Cap on tool names an ALLOW_ALL_TOOLS MCP session may register
-#: into the harness registry. Without it, an agent inventing names
-#: grows the registry without bound (5,000 invented names = 5,000
-#: entries, #70 round 6). Explicit allowlists are operator-sized
-#: and uncapped; servers with more tools should pass an explicit
-#: allowlist (or raise ``max_registered_tools``).
+#: Cap on tool names an ALLOW_ALL_TOOLS MCP session may keep
+#: registered in the harness registry. Without it, an agent
+#: inventing names grows the registry without bound (5,000
+#: invented names = 5,000 entries, #70 round 6). The cap is an
+#: LRU cache, not a hard refusal: registering a new name evicts
+#: the least-recently-used idle registration, so invented names
+#: cannot permanently lock out a real tool until restart (#70
+#: round 7). When the server exposes ``list_tools``, names it
+#: does not offer deny without consuming a slot at all.
+#: Explicit allowlists are operator-sized and uncapped.
 DEFAULT_MAX_REGISTERED_TOOLS = 256
 _MAX_TOOL_NAME_CHARS = 512
+# Bounds for trusting a server's list_tools as authoritative: a
+# list larger than this is treated as unavailable (LRU fallback)
+# rather than denying real tools past the bound.
+_MAX_LISTED_TOOLS = 4096
+_MAX_LIST_PAGES = 100
+
+logger = logging.getLogger("airframe")
 
 
 class GovernedMCPSession:
@@ -133,6 +147,124 @@ class GovernedMCPSession:
             return {"isError": is_error,
                     "content": [{"type": "text", "text": text}]}
 
+    def _lru_state(
+        self,
+    ) -> tuple[OrderedDict[str, None], dict[str, int]]:
+        """Shared (per-harness) LRU registrations + in-flight counts."""
+        registered = getattr(self._harness, "_mcp_registered_names", None)
+        if not isinstance(registered, OrderedDict):
+            registered = OrderedDict(
+                (name, None) for name in (registered or ())
+            )
+            self._harness._mcp_registered_names = registered  # type: ignore[attr-defined]
+        inflight = getattr(self._harness, "_mcp_inflight", None)
+        if not isinstance(inflight, dict):
+            inflight = {}
+            self._harness._mcp_inflight = inflight  # type: ignore[attr-defined]
+        return registered, inflight
+
+    def _trim_lru(self, protected: str | None = None) -> None:
+        """Evict least-recently-used idle registrations past the cap.
+
+        In-flight names are never evicted (their call is about to
+        look them up); if every registration is in flight the cap
+        is exceeded temporarily and trimmed as calls complete —
+        the bound is on idle registrations, so invented names
+        cannot lock out a real tool (#70 round 7).
+        """
+        registered, inflight = self._lru_state()
+        while len(registered) > self._max_registered_tools:
+            victim = next(
+                (
+                    name for name in registered
+                    if name != protected and not inflight.get(name)
+                ),
+                None,
+            )
+            if victim is None:
+                return
+            del registered[victim]
+            self._harness.registry.unregister(victim)
+
+    async def _server_tool_names(self) -> set[str] | None:
+        """Authoritative tool names from ``list_tools``, or None.
+
+        None means unavailable/untrustworthy (no ``list_tools``,
+        it raised, malformed or oversized/paginated beyond
+        bounds): the caller falls back to LRU registration under
+        ALLOW_ALL. A returned set — even empty — is authoritative:
+        names outside it deny without consuming a registration
+        slot or reaching the server (#70 round 7).
+        """
+        list_tools = getattr(self._session, "list_tools", None)
+        if not callable(list_tools):
+            return None
+        try:
+            params = inspect.signature(list_tools).parameters
+            accepts_cursor = "cursor" in params or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD
+                for param in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_cursor = True
+        names: set[str] = set()
+        cursor: Any = None
+        seen_cursors: set[Any] = set()
+        for _page in range(_MAX_LIST_PAGES):
+            try:
+                result = (
+                    list_tools(cursor=cursor)
+                    if accepts_cursor and cursor is not None
+                    else list_tools()
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            except Exception as err:
+                if not getattr(self, "_list_tools_warned", False):
+                    self._list_tools_warned = True
+                    logger.warning(
+                        "MCP list_tools failed (%s: %s); falling "
+                        "back to LRU registration under ALLOW_ALL",
+                        type(err).__name__, err,
+                    )
+                return None
+            if isinstance(result, dict):
+                tools = result.get("tools")
+                cursor = result.get("nextCursor") or result.get(
+                    "next_cursor"
+                )
+            elif isinstance(result, (list, tuple, set, frozenset)):
+                tools = result
+                cursor = None
+            else:
+                tools = getattr(result, "tools", None)
+                cursor = getattr(result, "nextCursor", None) or getattr(
+                    result, "next_cursor", None
+                )
+            if not isinstance(tools, (list, tuple, set, frozenset)):
+                return None
+            for item in tools:
+                tool_name: Any
+                if isinstance(item, str):
+                    tool_name = item
+                elif isinstance(item, dict):
+                    tool_name = item.get("name")
+                else:
+                    tool_name = getattr(item, "name", None)
+                if not isinstance(tool_name, str) or not tool_name.strip():
+                    return None  # malformed list: not authoritative
+                names.add(tool_name)
+                if len(names) > _MAX_LISTED_TOOLS:
+                    return None
+            if not cursor:
+                return names
+            if cursor in seen_cursors:
+                return None
+            seen_cursors.add(cursor)
+            if not accepts_cursor:
+                return None  # paginated but cannot follow: partial
+        return None  # too many pages: partial list, not authoritative
+
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         args = dict(arguments or {})
         if (
@@ -152,31 +284,32 @@ class GovernedMCPSession:
             return await self._session.call_tool(name, kwargs)
 
         # Only allowlisted names are registered: unknown-name spam
-        # cannot grow the registry. Non-allowlisted calls are denied
-        # by the pipeline without registration. Under ALLOW_ALL the
-        # registered-name set is capped (shared across sessions on
-        # this harness): invented names past the cap deny without
-        # registering or forwarding.
-        if (self._allowed is None or name in self._allowed) and name not in self._harness.registry:
-            if self._allowed is None:
-                registered = getattr(
-                    self._harness, "_mcp_registered_names", None
-                )
-                if registered is None:
-                    registered = set()
-                    self._harness._mcp_registered_names = registered  # type: ignore[attr-defined]
-                if len(registered) >= self._max_registered_tools:
-                    return self._denial_result(GovernanceDenied(
-                        f"MCP tool registration cap "
-                        f"({self._max_registered_tools}) reached; "
-                        f"refusing to register new tool name "
-                        f"'{name}' — pass an explicit allowed_tools "
-                        f"list for large servers",
-                        kind=DenialReason.TOOL_NOT_FOUND,
-                        tool=name, arguments=args,
-                    ))
-                registered.add(name)
+        # cannot grow the registry. Non-allowlisted calls are
+        # denied by the pipeline without registration. Under
+        # ALLOW_ALL, names the server does not offer (per
+        # list_tools, when available) deny without consuming a
+        # slot, and registrations are an LRU cache bounded by
+        # max_registered_tools (shared across sessions on this
+        # harness): invented names evict each other, never
+        # permanently lock out a real tool (#70 round 7).
+        mcp_managed = self._allowed is None
+        registered, inflight = self._lru_state()
+        if mcp_managed and name not in registered:
+            offered = await self._server_tool_names()
+            if offered is not None and name not in offered:
+                return self._denial_result(GovernanceDenied(
+                    f"MCP server does not offer tool '{name}'",
+                    kind=DenialReason.TOOL_NOT_FOUND,
+                    tool=name, arguments=args,
+                ))
+        if (mcp_managed or name in (self._allowed or ())) \
+                and name not in self._harness.registry:
             self._harness.registry.register(_forward, name=name)
+            if mcp_managed:
+                registered[name] = None
+                self._trim_lru(protected=name)
+        elif mcp_managed and name in registered:
+            registered.move_to_end(name)
         if args:
             # The **kwargs forwarder hides real parameters; warn on
             # rule arguments absent from the observed payload.
@@ -184,10 +317,21 @@ class GovernedMCPSession:
             self._harness._warn_rule_argument_typos(
                 name, known_names, known_paths, observed=True
             )
+        pinned = mcp_managed and name in registered
+        if pinned:
+            inflight[name] = inflight.get(name, 0) + 1
         try:
             return await self._harness.call(name, args)
         except (GovernanceDenied, AuditWriteError, StallDetectedError) as err:
             return self._denial_result(err)
+        finally:
+            if pinned:
+                remaining = inflight.get(name, 1) - 1
+                if remaining > 0:
+                    inflight[name] = remaining
+                else:
+                    inflight.pop(name, None)
+                self._trim_lru()
 
 
 def govern_mcp_session(

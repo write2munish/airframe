@@ -22,6 +22,7 @@ from airframe.governance.errors import (
     DenialReason,
     GovernanceDenied,
     GovernanceError,
+    NoSideEffectError,
     StallDetectedError,
 )
 
@@ -41,6 +42,7 @@ __all__ = [
     "DenialReason",
     "GovernanceDenied",
     "GovernanceError",
+    "NoSideEffectError",
     "HumanApprovalGate",
     "StallDetectedError",
     "StallDetector",

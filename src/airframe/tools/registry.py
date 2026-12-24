@@ -385,7 +385,7 @@ class ToolRegistry:
         overwrite: bool = False,
     ) -> ToolSpec:
         """Register a sync or async Python function as an executable tool."""
-        tool_name = name or getattr(fn, "__name__", type(fn).__name__)
+        tool_name: str = name or getattr(fn, "__name__", type(fn).__name__)
         if tool_name in self._tools and not overwrite:
             raise ValueError(f"Tool '{tool_name}' is already registered.")
 
@@ -546,6 +546,14 @@ class ToolRegistry:
         if name not in self._tools:
             raise ToolNotFoundError(f"Tool '{name}' is not registered.")
         return self._tools[name]
+
+    def unregister(self, name: str) -> bool:
+        """Remove a tool registration; True if one was present.
+
+        Used by the MCP adapter's LRU registration cache: an
+        evicted name re-registers on its next call (#70 round 7).
+        """
+        return self._tools.pop(name, None) is not None
 
     def __contains__(self, name: str) -> bool:
         return name in self._tools

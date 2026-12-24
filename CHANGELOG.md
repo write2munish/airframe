@@ -22,6 +22,71 @@ All notable changes to Airframe are documented here. The format follows
   `trace=`; their `tracer=` is now a deprecated alias.
 
 ### Fixed
+- Reviewer final round (#70), bug fixes only: cancellation /
+  KeyboardInterrupt / stall are never masked as audit-write
+  failures (`task.cancelled()` stays true); sync tools and sync
+  approval callbacks run in a worker thread in the async pipeline
+  so they cannot freeze the event loop (async callbacks awaited;
+  raising callbacks deny fail-closed). Budget: `record_usage`
+  respects active reservations, failed `reconcile` keeps the hold
+  and mutates nothing, final-commit overspend books the spend
+  without discarding the executed result, strict numeric/type
+  validation at construction (rule thresholds, delegation ceiling,
+  timestamps incl. ISO strings; predicate-less rules now match
+  their tool instead of never firing). Trace tooling tolerates
+  truncated/non-UTF8 lines and hostile `start_ns`, bounds
+  agent-controlled span strings, writes trace files `0600`,
+  escapes rich markup in CLI output, and executed-but-failed
+  spans record `ERROR`/`decision=ERROR`. Registry:
+  `load_from_file` no longer silently overwrites, `_private` /
+  `model_dump` parameters govern correctly, agent-supplied values
+  cannot override injected dependency defaults. Sensors fail
+  closed on bad input types; judge prompt frames candidate/context
+  as untrusted JSON data. `ApprovalRequest` copy/pickle no longer
+  corrupts; MCP session copy no longer recurses; adapter kwargs
+  beside `harness=` warn instead of being silently ignored;
+  redaction also catches derived renderings (case, grouping,
+  decimals, masked last-4, short PINs); `best_effort` warns once;
+  `check()` and `call()` agree on denial kind (allowlist first).
+  Known residual: a failed tool refunds its reservation even if
+  it spent before failing (charge-then-timeout) — see API docs.
+- Reviewer round 3 findings (#70): execution errors and stalls
+  after a tool ran render `EXECUTED ...` in every adapter (never a
+  plain `DENIED` inviting a blind retry; `GovernanceDenied.executed`,
+  `StallDetectedError` caught by adapters, new
+  `DenialReason.STALL_DETECTED`); MCP executed-but-unaudited success
+  returns `isError: False`. Amount detection covers
+  dataclass/NamedTuple params, camelCase (`totalAmount`,
+  `priceCents`) and non-token names (`payout`, `principal`, `fee`,
+  `amt`, `transfer_value`, `refund_inr`); depth/node cut-off fails
+  closed instead of silently missing a hidden amount. `price_id` /
+  `total_count` are no longer amounts, and auto-detected minor
+  units normalise to major (`amount_cents=900` binds as 9 beside
+  `amount=5`; explicitly named arguments still compare raw).
+  Typo warnings cover `ALLOW_ALL_TOOLS` near-miss tool names,
+  dotted-path tails and MCP/OpenAI schema parameters, without
+  false-positiving plain names that match nested fields. Argument
+  traversal is shared across rules (once per gate evaluation, not
+  per rule). Huge ints (`10**5000`) no longer crash rendering /
+  signature / config paths. Bare strings rejected in
+  `load_from_file(allowed_names=)`, `list_specs(names=)` and
+  `bind_phase(tool_names=)`; `sensitive_patterns=[]` now disables
+  the defaults instead of re-enabling them.
+- Reviewer round 3b findings (#70): `ExecutableGuard` forbidden
+  substrings/patterns also check unicode-unescaped, JSON-decoded
+  and NFKC-normalised text (`\u0044ROP TABLE` no longer bypasses);
+  `SchemaSensor` model instances get bounds + revalidation.
+  `StallDetector` trips on consecutive failures with alternating
+  tools / varying arguments. `Budget` rejects typo'd fields
+  instead of silently dropping the cap. Async `__call__` tools and
+  sync tools returning coroutines actually execute; `wrap()`
+  governs `*args`/`**kwargs`. `trace_id` cannot escape `trace_dir`;
+  `airframe trace` picks the newest trace by mtime. Smaller:
+  `ExitCodeSensor(False)` fails, `KeywordSensor` bare string
+  raises, `PythonASTSensor` renders Memory/Recursion errors,
+  pipeline skip messages name the failed sensor, judge tolerates
+  missing usage and non-JSON context, `GovernanceDenied` is a
+  `GovernanceError`, `py.typed` shipped.
 - Reviewer round 2 Med findings (#70): huge finite amounts
   (`10**400`) bind as inf instead of crashing `OverflowError`;
   adapters render a post-execution audit failure as

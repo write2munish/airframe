@@ -23,6 +23,7 @@ from airframe.governance import (
     DenialReason,
     GovernanceError,
     HumanApprovalGate,
+    StallDetectedError,
     StallDetector,
 )
 from airframe.guards import ExecutableGuard, GuardViolationError, PayloadBounds
@@ -80,6 +81,7 @@ __all__ = [
     "Sensor",
     "SensorPipeline",
     "SensorResult",
+    "StallDetectedError",
     "StallDetector",
     "TokenOverlapSensor",
     "ToolCallValidatorSensor",

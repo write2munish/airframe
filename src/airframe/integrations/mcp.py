@@ -15,6 +15,7 @@ instead of executing.
 
 from __future__ import annotations
 
+import copy as _copy
 from typing import Any, Callable, Literal
 
 from airframe.governance import (
@@ -24,13 +25,17 @@ from airframe.governance import (
     AuditWriteError,
     BudgetTracker,
     HumanApprovalGate,
+    StallDetectedError,
 )
 from airframe.governance.errors import validate_str_collection
 from airframe.harness import (
     GovernanceDenied,
     Harness,
+    denial_is_error,
     denial_text,
+    payload_argument_names,
     resolve_adapter_trace,
+    warn_ignored_adapter_kwargs,
 )
 from airframe.telemetry import AirframeTracer
 
@@ -49,7 +54,42 @@ class GovernedMCPSession:
         )
 
     def __getattr__(self, item: str) -> Any:
-        return getattr(self._session, item)
+        # Private/dunder lookups never delegate: copy/pickle probe
+        # for __deepcopy__/__getstate__/... on partially-built
+        # objects, and delegating ``_session`` itself recursed
+        # forever when it was not set yet.
+        if item.startswith("_"):
+            raise AttributeError(item)
+        try:
+            session = object.__getattribute__(self, "_session")
+        except AttributeError:
+            raise AttributeError(item) from None
+        return getattr(session, item)
+
+    def __copy__(self) -> GovernedMCPSession:
+        cls = type(self)
+        clone = cls.__new__(cls)
+        state = dict(self.__dict__)
+        if isinstance(state.get("_allowed"), set):
+            state["_allowed"] = set(state["_allowed"])
+        clone.__dict__.update(state)
+        return clone
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> GovernedMCPSession:
+        cls = type(self)
+        clone = cls.__new__(cls)
+        memo[id(self)] = clone
+        clone.__dict__.update(_copy.deepcopy(self.__dict__, memo))
+        return clone
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        if isinstance(state.get("_allowed"), set):
+            state["_allowed"] = set(state["_allowed"])
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         args = dict(arguments or {})
@@ -62,20 +102,28 @@ class GovernedMCPSession:
         # by the pipeline without registration.
         if (self._allowed is None or name in self._allowed) and name not in self._harness.registry:
             self._harness.registry.register(_forward, name=name)
+        if args:
+            # The **kwargs forwarder hides real parameters; warn on
+            # rule arguments absent from the observed payload.
+            known_names, known_paths = payload_argument_names(args)
+            self._harness._warn_rule_argument_typos(
+                name, known_names, known_paths, observed=True
+            )
         try:
             return await self._harness.call(name, args)
-        except (GovernanceDenied, AuditWriteError) as err:
+        except (GovernanceDenied, AuditWriteError, StallDetectedError) as err:
             text = denial_text(err)
+            is_error = denial_is_error(err)
             try:
                 from mcp.types import CallToolResult, TextContent
 
                 # is_error/isError kwarg name varies by SDK version.
                 return CallToolResult.model_validate(
-                    {"isError": True,
+                    {"isError": is_error,
                      "content": [TextContent(type="text", text=text)]}
                 )
             except ImportError:
-                return {"isError": True,
+                return {"isError": is_error,
                         "content": [{"type": "text", "text": text}]}
 
 
@@ -102,6 +150,14 @@ def govern_mcp_session(
             budget=budget,
             estimated_cost_usd=estimated_cost_usd,
             trace=resolve_adapter_trace(trace, tracer),
+            audit_policy=audit_policy,
+        )
+    else:
+        warn_ignored_adapter_kwargs(
+            harness, allowed_tools=allowed_tools,
+            approval_callback=approval_callback, budget=budget,
+            estimated_cost_usd=estimated_cost_usd,
+            approval_gate=approval_gate, tracer=tracer, trace=trace,
             audit_policy=audit_policy,
         )
     return GovernedMCPSession(

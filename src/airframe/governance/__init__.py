@@ -20,6 +20,7 @@ from airframe.governance.errors import (
     AuditWriteError,
     BudgetExceededError,
     DenialReason,
+    GovernanceDenied,
     GovernanceError,
     StallDetectedError,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "BudgetTracker",
     "Delegation",
     "DenialReason",
+    "GovernanceDenied",
     "GovernanceError",
     "HumanApprovalGate",
     "StallDetectedError",

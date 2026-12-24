@@ -8,6 +8,7 @@ from typing import Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.tree import Tree as RichTree
 
 import airframe
@@ -74,7 +75,11 @@ def trace(
         if not files:
             console.print("[red]No traces found.[/red]")
             raise typer.Exit(code=1)
-        trace_file = files[-1]
+        # Newest by modification time, not lexicographically last
+        # (trace ids are random hex).
+        trace_file = max(
+            files, key=lambda f: (f.stat().st_mtime_ns, f.name)
+        )
     tree = build_trace_tree(load_trace(trace_file))
     if json_output:
         console.print_json(json.dumps(tree))
@@ -94,13 +99,13 @@ def trace(
         reason = attrs.get("reason") or node.get("error")
         if reason:
             label += f" — {reason}"
-        branch = parent.add(label)
+        branch = parent.add(markup_escape(label))
         children = node.get("children") or []
         assert isinstance(children, list)
         for child in children:
             render(child, branch)
 
-    root = RichTree(f"Trace {trace_file.stem}")
+    root = RichTree(markup_escape(f"Trace {trace_file.stem}"))
     for node in tree.get("roots", []):
         render(node, root)
     console.print(root)
@@ -126,6 +131,11 @@ def report(
         console.print("[red]No traces found.[/red]")
         raise typer.Exit(code=1)
     data = build_denial_report([target], top_reasons=top)
+    if not data["files"]:
+        # An existing but empty directory is still "no traces",
+        # not a successful empty report.
+        console.print("[red]No traces found.[/red]")
+        raise typer.Exit(code=1)
     if json_output:
         console.print_json(json.dumps(data))
         return
@@ -136,8 +146,17 @@ def report(
     )
     console.print(
         "Decisions: "
-        + (", ".join(f"{k} {v}" for k, v in decisions.items()) or "none")
+        + (
+            ", ".join(
+                f"{markup_escape(str(k))} {v}" for k, v in decisions.items()
+            )
+            or "none"
+        )
     )
+    for missing in data.get("missing_paths", []):
+        console.print(
+            f"[yellow]Missing path skipped: {markup_escape(str(missing))}[/yellow]"
+        )
     if data["malformed_lines"]:
         console.print(f"[yellow]Malformed lines skipped: "
                       f"{data['malformed_lines']}[/yellow]")
@@ -147,11 +166,13 @@ def report(
         if counts:
             console.print(f"\n[bold]{title}:[/bold]")
             for name, count in counts.items():
-                console.print(f"  {count:>5}  {name}")
+                console.print(f"  {count:>5}  {markup_escape(str(name))}")
     if data["top_denial_reasons"]:
         console.print("\n[bold]Top denial reasons:[/bold]")
         for item in data["top_denial_reasons"]:
-            console.print(f"  {item['count']:>5}  {item['reason']}")
+            console.print(
+                f"  {item['count']:>5}  {markup_escape(str(item['reason']))}"
+            )
 
 
 if __name__ == "__main__":

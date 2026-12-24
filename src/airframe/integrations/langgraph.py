@@ -26,13 +26,17 @@ from airframe.governance import (
     AuditWriteError,
     BudgetTracker,
     HumanApprovalGate,
+    StallDetectedError,
 )
 from airframe.harness import (
     GovernanceDenied,
     Harness,
     denial_text,
+    model_argument_names,
     resolve_adapter_trace,
     run_sync,
+    schema_argument_names,
+    warn_ignored_adapter_kwargs,
 )
 from airframe.telemetry import AirframeTracer
 
@@ -76,6 +80,14 @@ def govern_tools(
             trace=resolve_adapter_trace(trace, tracer),
             audit_policy=audit_policy,
         )
+    else:
+        warn_ignored_adapter_kwargs(
+            harness, allowed_tools=allowed_tools,
+            approval_callback=approval_callback, budget=budget,
+            estimated_cost_usd=estimated_cost_usd,
+            approval_gate=approval_gate, tracer=tracer, trace=trace,
+            audit_policy=audit_policy,
+        )
     for tool in tools:
         # Async-only tools have func=None and a coroutine; registering
         # their inherited _run (which demands a config arg) breaks
@@ -88,12 +100,17 @@ def govern_tools(
         if func is None:
             raise TypeError(f"Cannot govern tool {tool!r}: no callable found")
         harness.registry.register(func, name=tool.name)
+        known = model_argument_names(
+            getattr(tool, "args_schema", None)
+        ) or schema_argument_names(getattr(tool, "args_schema", None))
+        if known is not None:
+            harness._warn_rule_argument_typos(tool.name, known[0], known[1])
 
     def make_governed(tool: Any) -> Any:
         async def governed_async(**kwargs: Any) -> Any:
             try:
                 return await harness.call(tool.name, kwargs)
-            except (GovernanceDenied, AuditWriteError) as err:
+            except (GovernanceDenied, AuditWriteError, StallDetectedError) as err:
                 return denial_text(err)
 
         def governed(**kwargs: Any) -> Any:

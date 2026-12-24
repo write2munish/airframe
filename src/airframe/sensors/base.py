@@ -43,7 +43,9 @@ class SensorPipeline:
     """Orchestrates multi-tier sensor evaluations with fast-fail short-circuiting."""
 
     def __init__(self, sensors: list[Sensor] | None = None) -> None:
-        self.sensors: list[Sensor] = sensors or []
+        # Copy: mutating the caller's list afterwards must not
+        # add/remove sensors from this pipeline (and vice versa).
+        self.sensors: list[Sensor] = list(sensors) if sensors else []
 
     def add_sensor(self, sensor: Sensor) -> None:
         """Register a sensor in the pipeline."""
@@ -71,6 +73,7 @@ class SensorPipeline:
         results: list[SensorResult] = []
 
         tier1_failed = False
+        tier1_failed_by = ""
 
         for sensor in sorted_sensors:
             if short_circuit and tier1_failed and sensor.tier > 1:
@@ -80,16 +83,22 @@ class SensorPipeline:
                         sensor_name=sensor.name,
                         tier=sensor.tier,
                         passed=False,
-                        message=f"Skipped due to prior Tier 1 failure in '{results[0].sensor_name}'.",
+                        message=f"Skipped due to prior Tier 1 failure in '{tier1_failed_by}'.",
                         diagnostics={"skipped": True},
                     )
                 )
                 continue
 
-            result = await sensor.evaluate(candidate, context)
+            # Shallow-copy context per sensor: one sensor mutating
+            # it must not change what later sensors see.
+            result = await sensor.evaluate(
+                candidate,
+                dict(context) if isinstance(context, dict) else context,
+            )
             results.append(result)
 
-            if sensor.tier == 1 and not result.passed:
+            if sensor.tier == 1 and not result.passed and not tier1_failed:
                 tier1_failed = True
+                tier1_failed_by = sensor.name
 
         return results

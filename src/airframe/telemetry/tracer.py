@@ -19,6 +19,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from contextvars import ContextVar, Token
 from pathlib import Path
@@ -328,6 +329,20 @@ class _SpanContext:
         self.__exit__(exc_type, exc_val, exc_tb)
 
 
+def _close_quietly(handle: TextIO) -> None:
+    """Finalizer for an abandoned tracer's trace file.
+
+    Spans are flushed to the OS on every write, so closing here
+    loses nothing; it only prevents the ``ResourceWarning:
+    unclosed file`` that a garbage-collected handle otherwise
+    emits at an arbitrary later allocation (CI, Python 3.11).
+    """
+    try:
+        handle.close()
+    except Exception:  # noqa: BLE001 - finalizer must not raise
+        pass
+
+
 class AirframeTracer:
     """Streams hierarchical execution spans to a JSONL trace file.
 
@@ -366,6 +381,7 @@ class AirframeTracer:
         self._lock = threading.Lock()
         self._spans: deque[SpanRecord] = deque(maxlen=max_spans)
         self._file: TextIO | None = None
+        self._finalizer: weakref.finalize[Any, Any] | None = None
         self._otel_tracer = _try_get_otel_tracer()
 
     def start_span(
@@ -401,6 +417,13 @@ class AirframeTracer:
             except BaseException:
                 os.close(fd)
                 raise
+            # The finalizer holds the handle, so it cannot be
+            # garbage-collected (with a ResourceWarning) before
+            # the tracer itself is; abandoning a tracer without
+            # close() then closes the file quietly.
+            self._finalizer = weakref.finalize(
+                self, _close_quietly, self._file
+            )
         return self._file
 
     def ensure_writable(self) -> None:
@@ -498,6 +521,9 @@ class AirframeTracer:
             if self._file is None:
                 return
             handle, self._file = self._file, None
+            if self._finalizer is not None:
+                self._finalizer.detach()
+                self._finalizer = None
             failure: Exception | None = None
             try:
                 if handle.closed:

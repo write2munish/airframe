@@ -252,7 +252,14 @@ def _govern_with_rule(rule: ApprovalRule) -> list[warnings.WarningMessage]:
         def refund(payment: _Payment) -> dict[str, bool]:
             return {"ok": True}
 
-    return caught
+    # Only this feature's warnings: unrelated warnings (e.g. a
+    # ResourceWarning from an earlier test's garbage, whose GC
+    # timing differs across Python versions) must not flake this.
+    return [
+        w for w in caught
+        if issubclass(w.category, UserWarning)
+        and "ApprovalRule" in str(w.message)
+    ]
 
 
 def test_typo_warnings_nested_and_dotted() -> None:

@@ -102,9 +102,18 @@ step-up thresholds, as do amount-like names (`refund_amount`,
 `grand_total`, `totalAmount`, `priceCents`, `transfer_value`,
 `payout`, `fee`, `amt`, `subtotal`, `withdrawal_sum`,
 `amount_in_minor_units`, `currency_amount`, `rate_amount`,
-`payment_method_amount`, currency-suffixed `refund_inr`).
-Metadata names ending in a descriptor token are not amounts
-(`price_id`, `total_count`, `amount_type`, `amount_currency`).
+`payment_method_amount`, `amount_per_item`, `price_per_item`,
+`cost_per_page`, `total_due`, `total_paid`, `total_payable`,
+`max_transfer_value`, currency-suffixed `refund_inr`). Strong
+money tokens bind even before a count-style ending
+(`amount_per_item` is money per item, not a count); weak tokens
+(`total`/`sum`/`value`/`minor`) bind only in money-shaped
+positions. Metadata names ending in a descriptor token are not
+amounts (`price_id`, `total_count`, `amount_type`,
+`amount_currency`, `total_pages`, `max_value`, `minor_version`).
+Auto-detection is a heuristic: set `amount_argument=` on a
+delegation / step-up gate when the amount field is known, so
+safety does not depend on name-guessing.
 Minor units compare raw, auto-detected or explicitly named -
 set thresholds/ceilings in the units the tool actually sends
 (`ApprovalRule(..., "amount_cents", gt=500_000)` for 5,000.00).
@@ -439,6 +448,16 @@ least-recently-used idle registration, so invented names cannot
 grow the registry without bound *or* permanently lock out a
 real tool. Explicit allowlists are operator-sized and uncapped
 — prefer one for large servers. Invalid tool names (empty,
-overlong, control characters) deny without registering.
+overlong, control characters) deny without registering. The
+`list_tools` result is cached for
+`list_tools_cache_ttl_seconds=30` (0 disables), so invented
+names cannot refetch a paginated listing per call; a name
+missing from the cached list triggers one refresh after a
+1-second miss cooldown, so a newly added real tool is denied
+for at most that cooldown, and
+`session.invalidate_list_tools_cache()` (call it on a
+tools/list_changed notification) refreshes immediately.
+`list_tools` failures are cached only briefly and fall back to
+LRU registration, so real tools are not denied.
 
 Example: [`examples/mcp_governance.py`](../examples/mcp_governance.py).

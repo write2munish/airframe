@@ -47,11 +47,16 @@ _BENIGN_KEYS = (
     "default_value", "sum_of_squares", "sum", "align",
     "price_id", "total_count", "amount_currency", "note",
     "page", "cursor", "label_üñïçødé", "Refund Payment",
+    "total_records", "min_value", "expense_category", "tax_rate",
 )
 _AMOUNT_KEYS = (
     "amount", "amount_inr", "refund_amount", "grand_total",
     "totalAmount", "amount_cents", "unit_price", "payout",
     "currency_amount", "subtotal", "withdrawal_sum",
+    # Item 79: strong token + count ending, total/value shapes.
+    "amount_per_item", "price_per_item", "cost_per_page",
+    "total_due", "total_paid", "total_payable",
+    "max_transfer_value",
 )
 _JUNK_VALUES: tuple[Any, ...] = (
     None, True, False, 0, -1, 3.5, float("nan"), float("inf"),

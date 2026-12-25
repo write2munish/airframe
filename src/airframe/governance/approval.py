@@ -237,46 +237,88 @@ def _optional_str(value: Any, field: str) -> str | None:
 
 
 # Amount argument names auto-detected for delegation ceilings / step-up.
-# Strong tokens bind wherever they appear. Weak tokens (``total``,
-# ``sum``, ``value``, ``minor``) bind only in money-shaped positions
-# (see ``_is_amount_key``): ``total_pages``, ``sum_of_squares``,
-# ``max_value`` and ``minor_version`` are benign fields that tripped
-# ceilings/step-up and denied legitimate calls (#70 round 7).
+# Ordering is the whole game (#70 round 8, item 79): metadata
+# suffixes veto first (``price_id``), then strong/secondary money
+# tokens bind wherever they appear (``amount_per_item``,
+# ``total_due``), then weak tokens (``total``/``sum``/``value``/
+# ``minor``) bind only in money-shaped positions so benign fields
+# (``total_pages``, ``max_value``, ``minor_version``) do not trip
+# ceilings. A count-style ending (item/page/record/line) must
+# never veto a strong token: round 7 checked endings first and
+# 20 of 24 realistic money names (``price_per_item``,
+# ``cost_per_page`` ...) silently stopped binding. The
+# two-direction table in tests/unit/test_amount_name_table.py
+# pins both directions; every heuristic edit must satisfy it.
 _AMOUNT_TOKENS = frozenset({
-    "amount", "subtotal", "subtotals", "price",
-    "cost", "fee", "fees", "amt",
+    "amount", "amounts", "subtotal", "subtotals", "price", "prices",
+    "cost", "costs", "fee", "fees", "amt",
     "payout", "payouts", "principal", "charge", "charges",
     "cents", "paise", "pence", "withdrawal", "withdrawals",
 })
-# A name ending in one of these counts/describes things, not money,
-# whatever amount-ish token precedes it.
-_NON_AMOUNT_ENDINGS = frozenset({
-    "page", "pages", "item", "items", "version", "versions",
-    "square", "squares", "align", "alignment", "line", "lines",
-    "row", "rows", "record", "records", "entry", "entries",
-    "result", "results", "element", "elements", "node", "nodes",
-    "char", "chars", "character", "characters", "word", "words",
+# Money nouns that bind on their own but are not as unambiguous
+# as the strong tokens: ``total_due`` / ``outstanding_balance`` /
+# ``payment_due`` / ``total_tax`` are amounts; the metadata
+# suffix veto below still covers ``due_date``, ``tax_rate``,
+# ``balance_type``, ``expense_category``, ``tax_return``.
+_SECONDARY_MONEY_TOKENS = frozenset({
+    "balance", "balances", "due", "paid", "payable", "receivable",
+    "receivables", "owed", "tax", "taxes", "discount", "discounts",
+    "revenue", "income", "expense", "expenses", "spend", "spent",
+    "refund", "refunds", "deposit", "deposits",
 })
-# A name ENDING in one of these is metadata about money, not
-# money: ``price_id`` / ``total_count`` / ``amount_type`` /
-# ``amount_currency`` must not bind a ceiling (and an id string
-# must not read as an unverifiable amount). Suffix-only (#70
-# round 6): a veto token anywhere let ``currency_amount``,
-# ``rate_amount`` and ``payment_method_amount`` bypass ceilings
-# and step-up entirely.
+# A name ENDING in one of these is metadata about money (or a
+# document describing it), not money itself: ``price_id`` /
+# ``total_count`` / ``amount_type`` / ``amount_currency`` /
+# ``minor_version`` / ``expense_category`` / ``tax_return`` must
+# not bind a ceiling (and an id string must not read as an
+# unverifiable amount). Suffix-only (#70 round 6): a veto token
+# anywhere let ``currency_amount``, ``rate_amount`` and
+# ``payment_method_amount`` bypass ceilings and step-up entirely.
 _NON_AMOUNT_TOKENS = frozenset({
     "id", "ids", "identifier", "type", "kind", "count", "qty",
     "quantity", "rate", "ratio", "percent", "percentage", "code",
     "name", "currency", "status", "flag", "enabled", "format",
-    "method", "mode", "date", "time",
+    "method", "mode", "date", "time", "version", "versions",
+    "category", "categories", "score", "scores", "align",
+    "alignment", "square", "squares", "report", "statement",
+    "return", "sheet", "form", "document", "receipt", "invoice",
+    "reason", "reasons", "note", "notes", "description",
+    "comment", "message", "text", "label", "title",
 })
-# Metadata only as a suffix: ``price_unit`` / ``amount_at`` describe
-# money, but ``unit_price``, ``price_per_unit`` and
+# Metadata only as a suffix: ``price_unit`` / ``amount_at``
+# describe money, but ``unit_price``, ``price_per_unit`` and
 # ``amount_at_risk`` ARE money — a veto token anywhere in the name
 # let those bypass step-up/ceilings (#70 blockers).
 _NON_AMOUNT_SUFFIX_TOKENS = frozenset({"unit", "units", "at"})
 _CURRENCY_TOKENS = frozenset({
     "inr", "usd", "eur", "gbp", "jpy", "aud", "cad", "sgd", "aed",
+})
+# What may follow a weak token and still read as money:
+# ``total_due`` / ``total_tax`` / ``sum_total`` / ``value_paid`` /
+# ``total_per_item``. ``total_pages`` / ``total_distance`` /
+# ``sum_of_squares`` have no money follower and do not bind.
+_MONEY_FOLLOWERS = (
+    _AMOUNT_TOKENS | _SECONDARY_MONEY_TOKENS | _CURRENCY_TOKENS
+    | {"total", "sum", "value", "minor", "per", "shipping"}
+)
+# ``pages_total`` / ``records_total`` count things; ``line_total``
+# / ``item_total`` / ``order_total`` are invoice money, so line /
+# item are deliberately absent here.
+_COUNT_TOTAL_PREFIXES = frozenset({
+    "page", "pages", "record", "records", "row", "rows",
+    "entry", "entries", "result", "results", "element", "elements",
+    "node", "nodes", "char", "chars", "character", "characters",
+    "word", "words", "version", "versions",
+})
+# ``max_value`` / ``default_value`` are configuration bounds, but
+# only when nothing money-shaped precedes ``value``:
+# ``max_transfer_value`` / ``default_payment_value`` ARE money
+# (#70 item 79). Any other ``*_value`` (``transfer_value``,
+# ``market_value``, ``asset_value``) binds.
+_VALUE_CONFIG_PREFIXES = frozenset({
+    "max", "min", "default", "initial", "threshold", "limit",
+    "current", "previous", "old", "new", "expected", "actual",
+    "target",
 })
 
 
@@ -287,22 +329,61 @@ def _name_tokens(name: str) -> list[str]:
     return [t for t in re.split(r"[^a-z]+", spaced.lower()) if t]
 
 
+def _weak_token_binds(tokens: list[str]) -> bool:
+    """``total`` / ``sum`` / ``value`` / ``minor`` in a money shape.
+
+    Unified OR, not an if/elif chain: ``value_total_due`` and
+    ``minor_total`` must bind even though an earlier weak token
+    alone would not (#70 item 79).
+    """
+    for idx, token in enumerate(tokens):
+        following = tokens[idx + 1] if idx + 1 < len(tokens) else None
+        if token == "total":
+            if following is None:
+                # grand_total / line_total / invoice_total; not
+                # pages_total / records_total (counts).
+                if idx == 0 or tokens[idx - 1] not in _COUNT_TOTAL_PREFIXES:
+                    return True
+            elif following in _MONEY_FOLLOWERS:
+                return True
+        elif token == "sum":
+            if following is None:
+                # payment_sum / lump_sum; bare ``sum`` and
+                # ``check_sum`` are arithmetic/checksum, not money.
+                if idx >= 1 and tokens[idx - 1] != "check":
+                    return True
+            elif following in _MONEY_FOLLOWERS:
+                return True
+        elif token == "value":
+            if following is None:
+                if idx == 0:
+                    return True  # bare ``value`` can be money
+                prefix = tokens[:idx]
+                if not all(t in _VALUE_CONFIG_PREFIXES for t in prefix):
+                    return True
+            elif following in _MONEY_FOLLOWERS:
+                return True
+        elif token == "minor":
+            # minor_units / amount_in_minor_units ARE money;
+            # minor_version is vetoed above as metadata.
+            if following in ("unit", "units"):
+                return True
+    return False
+
+
 def _is_amount_key(name: str) -> bool:
-    """Amount-like argument name (#70): any name with an amount token
-    (``refund_amount``, ``grand_total``, ``totalAmount``,
-    ``priceCents``, ``transfer_value``, ``payout``, ``fee``, ``amt``)
-    or a currency suffix (``refund_inr``, ``payment_usd``). Names
-    that are metadata about money (``price_id``, ``total_count``)
-    are not amounts."""
+    """Amount-like argument name (#70): strong/secondary money
+    tokens anywhere (``amount_per_item``, ``price_per_item``,
+    ``total_due``, ``outstanding_balance``), weak tokens in
+    money-shaped positions (``grand_total``, ``max_transfer_value``,
+    ``transfer_value``), or a currency suffix (``refund_inr``,
+    ``payment_usd``). Metadata about money (``price_id``,
+    ``total_count``, ``total_pages``, ``max_value``) is not an
+    amount."""
     tokens = _name_tokens(name)
     if not tokens:
         return False
     if len(tokens) >= 2 and tokens[-1] in _NON_AMOUNT_TOKENS:
-        return False
-    if len(tokens) >= 2 and tokens[-1] in _NON_AMOUNT_ENDINGS:
-        # total_pages / total_items / minor_version /
-        # sum_of_squares: counts and descriptors, not money (#70
-        # round 7). A bare ``align`` is likewise not an amount.
         return False
     if tokens == ["align"] or tokens == ["sum"]:
         return False
@@ -317,45 +398,10 @@ def _is_amount_key(name: str) -> bool:
         return False
     if any(t in _AMOUNT_TOKENS for t in tokens):
         return True
-    if "total" in tokens:
-        # grand_total / order_total / total_amount ARE money;
-        # total_pages / total_distance are not: ``total`` binds
-        # as a suffix, or before an amount/currency token.
-        if tokens[-1] == "total":
-            return True
-        idx = tokens.index("total")
-        return idx + 1 < len(tokens) and (
-            tokens[idx + 1] in _AMOUNT_TOKENS
-            or tokens[idx + 1] in _CURRENCY_TOKENS
-            or tokens[idx + 1] in ("value", "sum")
-        )
-    if "sum" in tokens:
-        # withdrawal_sum / payment_sum ARE money; bare ``sum`` and
-        # sum_of_squares are arithmetic, not a payment amount.
-        if tokens[-1] == "sum" and len(tokens) >= 2:
-            return True
-        idx = tokens.index("sum")
-        return idx + 1 < len(tokens) and (
-            tokens[idx + 1] in _AMOUNT_TOKENS
-            or tokens[idx + 1] in _CURRENCY_TOKENS
-            or tokens[idx + 1] == "value"
-        )
-    if "minor" in tokens:
-        # amount_in_minor_units (strong token above) / minor_units
-        # ARE money; minor_version is not.
-        return "unit" in tokens or "units" in tokens
-    if "value" in tokens:
-        # transfer_value / bare ``value`` can be money; max_value /
-        # min_value / default_value are configuration bounds.
-        if tokens[-1] == "value" and tokens[0] not in (
-            "max", "min", "default",
-        ):
-            return True
-        idx = tokens.index("value")
-        return idx + 1 < len(tokens) and (
-            tokens[idx + 1] in _AMOUNT_TOKENS
-            or tokens[idx + 1] in _CURRENCY_TOKENS
-        )
+    if any(t in _SECONDARY_MONEY_TOKENS for t in tokens):
+        return True
+    if _weak_token_binds(tokens):
+        return True
     return len(tokens) >= 2 and tokens[-1] in _CURRENCY_TOKENS
 
 

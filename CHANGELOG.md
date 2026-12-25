@@ -80,6 +80,24 @@ All notable changes to Airframe are documented here. The format follows
     open in #65 (workflow-file edit).
 
 ### Fixed
+- Reviewer round 8 (#70 items 79-80): amount-name detection
+  checked count-style endings (item/page/record/line) before
+  strong money tokens and bound `total`/`value` only in narrow
+  positions, so 20 of 24 realistic money names
+  (`amount_per_item`, `price_per_item`, `cost_per_page`,
+  `total_due`, `total_paid`, `total_payable`,
+  `max_transfer_value`, ...) silently stopped binding step-up
+  and delegation ceilings — a ceiling bound a small detected
+  sibling instead of the real amount. Strong/secondary money
+  tokens now bind wherever they appear, weak tokens bind in
+  money-shaped positions, and a two-direction regression table
+  (benign names must pass AND money names must bind) pins the
+  heuristic. MCP `list_tools` results are now cached
+  (`list_tools_cache_ttl_seconds=30`, 0 disables): invented
+  names no longer refetch a paginated listing per call, a
+  missing name refreshes once after a 1-second cooldown so a
+  newly added real tool is not stale-denied for the TTL, and
+  `invalidate_list_tools_cache()` refreshes immediately.
 - Reviewer round 7 (#70): MCP `ALLOW_ALL_TOOLS` registration cap
   could be exhausted by invented names, permanently locking out
   real tools until restart — names the server does not offer

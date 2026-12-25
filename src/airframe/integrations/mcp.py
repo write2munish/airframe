@@ -15,9 +15,12 @@ instead of executing.
 
 from __future__ import annotations
 
+import asyncio
 import copy as _copy
 import inspect
 import logging
+import math
+import time
 from collections import OrderedDict
 from typing import Any, Callable, Literal
 
@@ -63,6 +66,19 @@ _MAX_TOOL_NAME_CHARS = 512
 # rather than denying real tools past the bound.
 _MAX_LISTED_TOOLS = 4096
 _MAX_LIST_PAGES = 100
+#: How long a ``list_tools`` result is trusted under ALLOW_ALL
+#: (#70 item 80). Without a cache, every invented name refetched
+#: the full listing — 20 invented names against a 100-page server
+#: meant 2,000 page requests. A name the cached list does not
+#: offer still triggers one refresh once the miss-refresh
+#: cooldown below has elapsed, so a newly added real tool is
+#: denied for at most that cooldown, never the whole TTL; call
+#: ``GovernedMCPSession.invalidate_list_tools_cache()`` on a
+#: tools/list_changed notification to refresh immediately.
+#: ``list_tools_cache_ttl_seconds=0`` disables caching.
+DEFAULT_LIST_TOOLS_CACHE_TTL_SECONDS = 30.0
+_LIST_TOOLS_MISS_REFRESH_SECONDS = 1.0
+_LIST_TOOLS_FAILURE_CACHE_SECONDS = 1.0
 
 logger = logging.getLogger("airframe")
 
@@ -72,7 +88,11 @@ class GovernedMCPSession:
 
     def __init__(self, session: Any, harness: Harness,
                  allowed_tools: list[str] | _AllowAllTools | None = None,
-                 max_registered_tools: int = DEFAULT_MAX_REGISTERED_TOOLS
+                 max_registered_tools: int = DEFAULT_MAX_REGISTERED_TOOLS,
+                 list_tools_cache_ttl_seconds: float = (
+                     DEFAULT_LIST_TOOLS_CACHE_TTL_SECONDS
+                 ),
+                 _clock: Callable[[], float] = time.monotonic,
                  ) -> None:
         if (
             isinstance(max_registered_tools, bool)
@@ -80,9 +100,30 @@ class GovernedMCPSession:
             or max_registered_tools < 1
         ):
             raise ValueError("max_registered_tools must be an integer >= 1")
+        if (
+            isinstance(list_tools_cache_ttl_seconds, bool)
+            or not isinstance(list_tools_cache_ttl_seconds, (int, float))
+            or not math.isfinite(list_tools_cache_ttl_seconds)
+            or list_tools_cache_ttl_seconds < 0
+        ):
+            raise ValueError(
+                "list_tools_cache_ttl_seconds must be a finite number "
+                ">= 0 (0 disables the cache)"
+            )
+        if not callable(_clock):
+            raise ValueError("_clock must be callable")
         self._session = session
         self._harness = harness
         self._max_registered_tools = max_registered_tools
+        self._list_tools_cache_ttl = float(list_tools_cache_ttl_seconds)
+        self._clock = _clock
+        # (expires_at, offered names | None-for-failure) | None
+        self._list_tools_cache: (
+            tuple[float, frozenset[str] | None] | None
+        ) = None
+        self._list_tools_fetched_at: float | None = None
+        self._list_tools_lock: asyncio.Lock | None = None
+        self._list_tools_generation = 0
         # ALLOW_ALL_TOOLS: register names the server is asked for
         # (the harness allowlist is the gate), bounded by the cap
         # above; a bare sentinel used to crash
@@ -113,6 +154,10 @@ class GovernedMCPSession:
         state = dict(self.__dict__)
         if isinstance(state.get("_allowed"), set):
             state["_allowed"] = set(state["_allowed"])
+        # A lock belongs to one event-loop user; the clone gets
+        # its own (created lazily) but shares the cached listing.
+        if state:
+            state["_list_tools_lock"] = None
         clone.__dict__.update(state)
         return clone
 
@@ -120,17 +165,50 @@ class GovernedMCPSession:
         cls = type(self)
         clone = cls.__new__(cls)
         memo[id(self)] = clone
-        clone.__dict__.update(_copy.deepcopy(self.__dict__, memo))
+        state = {
+            k: v for k, v in self.__dict__.items()
+            if k != "_list_tools_lock"
+        }
+        clone.__dict__.update(_copy.deepcopy(state, memo))
+        if state:
+            clone.__dict__["_list_tools_lock"] = None
         return clone
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
         if isinstance(state.get("_allowed"), set):
             state["_allowed"] = set(state["_allowed"])
+        state.pop("_list_tools_lock", None)  # not picklable
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
+        if not state:
+            return
         self.__dict__.update(state)
+        # Defaults for state pickled before the cache existed.
+        self.__dict__.setdefault(
+            "_list_tools_cache_ttl",
+            DEFAULT_LIST_TOOLS_CACHE_TTL_SECONDS)
+        self.__dict__.setdefault("_clock", time.monotonic)
+        self.__dict__.setdefault("_list_tools_cache", None)
+        self.__dict__.setdefault("_list_tools_fetched_at", None)
+        self.__dict__.setdefault("_list_tools_generation", 0)
+        self.__dict__["_list_tools_lock"] = None
+
+    def invalidate_list_tools_cache(self) -> None:
+        """Drop the cached ``list_tools`` result (#70 item 80).
+
+        Call this when the server signals its tool list changed
+        (MCP ``notifications/tools/list_changed``) so the next
+        unregistered name refetches immediately instead of
+        waiting out the TTL / miss-refresh cooldown.
+        """
+        self._list_tools_cache = None
+        self._list_tools_fetched_at = None
+        # A fetch already in flight must not repopulate the
+        # cache with a pre-change listing when it lands.
+        self._list_tools_generation = (
+            getattr(self, "_list_tools_generation", 0) + 1)
 
     def _denial_result(self, err: BaseException) -> Any:
         text = denial_text(err)
@@ -186,8 +264,70 @@ class GovernedMCPSession:
             del registered[victim]
             self._harness.registry.unregister(victim)
 
-    async def _server_tool_names(self) -> set[str] | None:
+    async def _server_tool_names(
+        self, requested: str | None = None
+    ) -> frozenset[str] | None:
         """Authoritative tool names from ``list_tools``, or None.
+
+        Cached for ``list_tools_cache_ttl_seconds`` (#70 item 80):
+        invented-name floods must not refetch a paginated listing
+        per name. A requested name missing from the cached list
+        triggers one refresh once the miss-refresh cooldown since
+        the last fetch has elapsed, so a newly added real tool is
+        stale-denied for at most that cooldown (or until
+        ``invalidate_list_tools_cache()``), never the whole TTL.
+        Failures are cached only briefly, then retried; while a
+        failure is cached the caller falls back to LRU
+        registration, so real tools are not denied.
+        """
+        ttl = self._list_tools_cache_ttl
+        if ttl <= 0:
+            return await self._fetch_server_tool_names()
+        clock = self._clock
+        lock = self._list_tools_lock
+        if lock is None:
+            lock = asyncio.Lock()
+            self._list_tools_lock = lock
+        # The lock dedupes concurrent fetches: a parallel flood
+        # waits for the first listing, then reads the cache.
+        async with lock:
+            now = clock()
+            cache = self._list_tools_cache
+            if cache is not None and now < cache[0]:
+                offered = cache[1]
+                if offered is None:
+                    return None  # recent failure: LRU fallback
+                if requested is None or requested in offered:
+                    return offered
+                fetched_at = self._list_tools_fetched_at
+                cooldown = min(_LIST_TOOLS_MISS_REFRESH_SECONDS, ttl)
+                if fetched_at is not None and now - fetched_at < cooldown:
+                    return offered  # deny from cache, no refetch
+                # Possible newly added tool: refresh once.
+            generation = self._list_tools_generation
+            offered = await self._fetch_server_tool_names()
+            fetched_at = clock()
+            if generation != self._list_tools_generation:
+                return offered  # invalidated mid-fetch: do not cache
+            self._list_tools_fetched_at = fetched_at
+            if offered is None:
+                # No list_tools at all is cheap to recheck and
+                # must not mask a session gaining one; only
+                # cache failures of an existing list_tools.
+                if callable(getattr(self._session, "list_tools", None)):
+                    self._list_tools_cache = (
+                        fetched_at + min(
+                            _LIST_TOOLS_FAILURE_CACHE_SECONDS, ttl),
+                        None,
+                    )
+                else:
+                    self._list_tools_cache = None
+            else:
+                self._list_tools_cache = (fetched_at + ttl, offered)
+            return offered
+
+    async def _fetch_server_tool_names(self) -> frozenset[str] | None:
+        """One uncached ``list_tools`` fetch, or None.
 
         None means unavailable/untrustworthy (no ``list_tools``,
         it raised, malformed or oversized/paginated beyond
@@ -257,7 +397,7 @@ class GovernedMCPSession:
                 if len(names) > _MAX_LISTED_TOOLS:
                     return None
             if not cursor:
-                return names
+                return frozenset(names)
             if cursor in seen_cursors:
                 return None
             seen_cursors.add(cursor)
@@ -295,7 +435,7 @@ class GovernedMCPSession:
         mcp_managed = self._allowed is None
         registered, inflight = self._lru_state()
         if mcp_managed and name not in registered:
-            offered = await self._server_tool_names()
+            offered = await self._server_tool_names(name)
             if offered is not None and name not in offered:
                 return self._denial_result(GovernanceDenied(
                     f"MCP server does not offer tool '{name}'",
@@ -346,6 +486,10 @@ def govern_mcp_session(
     trace: bool | AirframeTracer | None = None,
     audit_policy: AuditPolicy | None = None,
     max_registered_tools: int = DEFAULT_MAX_REGISTERED_TOOLS,
+    list_tools_cache_ttl_seconds: float = (
+        DEFAULT_LIST_TOOLS_CACHE_TTL_SECONDS
+    ),
+    _clock: Callable[[], float] = time.monotonic,
 ) -> GovernedMCPSession:
     """Return a governed wrapper around an MCP client session."""
     if harness is None:
@@ -374,6 +518,8 @@ def govern_mcp_session(
     return GovernedMCPSession(
         session, harness,
         max_registered_tools=max_registered_tools,
+        list_tools_cache_ttl_seconds=list_tools_cache_ttl_seconds,
+        _clock=_clock,
         allowed_tools=(
             allowed_tools
             if allowed_tools is not None

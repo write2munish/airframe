@@ -4,7 +4,26 @@ All notable changes to Airframe are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-26
+
+### Security
+- Guard bypass via unicode escapes (advisory D):
+  `ExecutableGuard` forbidden-substring/pattern checks matched
+  the raw text only, so an escaped payload such as
+  `\u0044ROP TABLE` passed the check and decoded to
+  `DROP TABLE` downstream. Guards now also check
+  unicode-unescaped, JSON-decoded and NFKC-normalised variants,
+  and `SchemaSensor` applies bounds + revalidation to model
+  instances instead of skipping them. Affected: <= 0.4.0.
+  Patched: 0.5.0.
+- Approval-rule bypass via spaced tool names (advisory E): tool
+  names containing spaces (e.g. `"Refund Payment"`, common in
+  CrewAI/LangChain tools) never matched their `ApprovalRule`, so
+  the call executed without the required approval. Tool names
+  are now matched verbatim, spaces included. Affected:
+  <= 0.4.0. Patched: 0.5.0.
+- Upgrade: `pip install --upgrade airframe-harness`. See
+  [security advisories](https://github.com/write2munish/airframe/security/advisories).
 
 ### Added
 - Declared amount arguments (#81): name detection is a heuristic,
@@ -89,9 +108,8 @@ All notable changes to Airframe are documented here. The format follows
     non-text/bad-typed candidates; judge prompt format is
     JSON-framed untrusted data; trace files are `0600`.
   - Python >=3.11 (was >=3.10, untested): classifiers and README
-    aligned to 3.11/3.12; `Typing :: Typed` added (`py.typed`
-    shipped). CI still runs 3.11 only — 3.12/3.13 matrix remains
-    open in #65 (workflow-file edit).
+    aligned to 3.11+; `Typing :: Typed` added (`py.typed`
+    shipped). CI tests Python 3.11, 3.12 and 3.13 (#65).
 
 ### Fixed
 - Reviewer item 83: MCP tool failures are values, not exceptions

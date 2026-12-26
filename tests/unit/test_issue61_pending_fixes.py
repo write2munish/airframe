@@ -254,8 +254,11 @@ def test_emit_expired_guarded(tmp_path, caplog) -> None:
 
 
 def test_security_md_current() -> None:
+    import airframe
+
     text = (Path(__file__).parents[2] / "SECURITY.md").read_text()
-    assert "0.4.x" in text
+    major_minor = ".".join(airframe.__version__.split(".")[:2])
+    assert f"{major_minor}.x" in text
     assert "0.1.x" not in text
 
 

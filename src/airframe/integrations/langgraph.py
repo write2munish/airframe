@@ -17,6 +17,7 @@ before execution, with denials returned to the agent as tool results.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Literal
 
 from airframe.governance import (
@@ -58,6 +59,7 @@ def govern_tools(
     tracer: AirframeTracer | Literal[False] | None = None,
     trace: bool | AirframeTracer | None = None,
     audit_policy: AuditPolicy | None = None,
+    amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
 ) -> list[Any]:
     """Return governed copies of LangChain tools, same names and schemas.
 
@@ -83,6 +85,7 @@ def govern_tools(
                 audit_policy if audit_policy is not None
                 else "fail_closed"
             ),
+            amount_arguments=amount_arguments,
         )
     else:
         warn_ignored_adapter_kwargs(
@@ -91,6 +94,7 @@ def govern_tools(
             estimated_cost_usd=estimated_cost_usd,
             approval_gate=approval_gate, tracer=tracer, trace=trace,
             audit_policy=audit_policy,
+            amount_arguments=amount_arguments,
         )
     for tool in tools:
         # Async-only tools have func=None and a coroutine; registering

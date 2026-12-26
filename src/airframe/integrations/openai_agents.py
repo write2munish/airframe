@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Literal
 
 from airframe.governance import (
@@ -30,7 +31,11 @@ from airframe.governance import (
     HumanApprovalGate,
     StallDetectedError,
 )
-from airframe.governance.errors import _AllowAllTools, safe_json_dumps
+from airframe.governance.errors import (
+    _AllowAllTools,
+    _ExecutedResultFailure,
+    safe_json_dumps,
+)
 from airframe.harness import (
     GovernanceDenied,
     Harness,
@@ -50,6 +55,55 @@ _current_ctx: contextvars.ContextVar[Any] = contextvars.ContextVar(
     "airframe_openai_agents_ctx", default=None
 )
 
+# The SDK's default failure_error_function converts a tool
+# exception into an error *string* returned normally, and marks
+# the ToolContext with this attribute when it does. Without
+# checking it, a failed tool recorded as a governance success —
+# ALLOW span, budget reconciled, stall streak reset (reviewer
+# item 83, same pattern as MCP isError). The marker distinguishes
+# the SDK's error string from a tool legitimately returning the
+# same text. A custom failure_error_function sets no marker and
+# its string is indistinguishable from a real return value, so
+# that configuration still records success — documented in
+# docs/API.md.
+#
+# Older SDK versions (<0.23, still resolved in some environments)
+# set no marker and return a longer default string including the
+# exception text. When the marker attribute is absent entirely,
+# fall back to matching the known default strings across SDK
+# versions. On marker-capable SDKs the marker alone decides, so a
+# tool legitimately returning the default text still records
+# success there; on old SDKs that exact return is indistinguishable
+# and records failure (fail-closed).
+_SDK_DEFAULT_FAILURE_ATTR = "_function_tool_default_failure_handled"
+_SDK_DEFAULT_FAILURE_TEXTS = (
+    "An error occurred while running the tool.",
+    "An error occurred while running the tool. Please try again.",
+)
+_SDK_DEFAULT_FAILURE_PREFIX = (
+    "An error occurred while running the tool. Please try again. Error: "
+)
+
+
+def _sdk_sets_failure_marker() -> bool:
+    try:
+        from agents import tool as _sdk_tool
+    except Exception:
+        return False
+    return hasattr(_sdk_tool, "_DEFAULT_FAILURE_HANDLED_ATTR") or hasattr(
+        _sdk_tool, "_consume_function_tool_default_failure"
+    )
+
+
+def _is_sdk_default_failure(ctx: Any, result: Any) -> bool:
+    if getattr(ctx, _SDK_DEFAULT_FAILURE_ATTR, False):
+        return True
+    if _sdk_sets_failure_marker() or not isinstance(result, str):
+        return False
+    return result in _SDK_DEFAULT_FAILURE_TEXTS or result.startswith(
+        _SDK_DEFAULT_FAILURE_PREFIX
+    )
+
 
 def govern_tools(
     tools: list[Any],
@@ -62,6 +116,7 @@ def govern_tools(
     tracer: AirframeTracer | Literal[False] | None = None,
     trace: bool | AirframeTracer | None = None,
     audit_policy: AuditPolicy | None = None,
+    amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
 ) -> list[Any]:
     """Return governed copies of OpenAI Agents SDK function tools.
 
@@ -87,6 +142,7 @@ def govern_tools(
                 audit_policy if audit_policy is not None
                 else "fail_closed"
             ),
+            amount_arguments=amount_arguments,
         )
 
     else:
@@ -96,12 +152,27 @@ def govern_tools(
             estimated_cost_usd=estimated_cost_usd,
             approval_gate=approval_gate, tracer=tracer, trace=trace,
             audit_policy=audit_policy,
+            amount_arguments=amount_arguments,
         )
     def make_governed(tool: Any) -> Any:
         original_invoke = tool.on_invoke_tool
 
         async def _forward(**kwargs: Any) -> Any:
-            return await original_invoke(_current_ctx.get(), safe_json_dumps(kwargs))
+            ctx = _current_ctx.get()
+            # A reused context must not carry a previous call's
+            # failure marker into this one.
+            try:
+                setattr(ctx, _SDK_DEFAULT_FAILURE_ATTR, False)
+            except Exception:
+                pass
+            result = await original_invoke(ctx, safe_json_dumps(kwargs))
+            if _is_sdk_default_failure(ctx, result):
+                raise _ExecutedResultFailure(
+                    f"OpenAI Agents tool '{tool.name}' failed "
+                    f"(SDK returned its default error result)",
+                    output=result,
+                )
+            return result
 
         harness.registry.register(_forward, name=tool.name)
         known = schema_argument_names(
@@ -122,7 +193,13 @@ def govern_tools(
             token = _current_ctx.set(ctx)
             try:
                 return await harness.call(tool.name, arguments)
-            except (GovernanceDenied, AuditWriteError, StallDetectedError) as err:
+            except (GovernanceDenied, StallDetectedError) as err:
+                if err.output is not None:
+                    # SDK error-as-value result, already recorded
+                    # as an executed failure: return unchanged.
+                    return err.output
+                return denial_text(err)
+            except AuditWriteError as err:
                 return denial_text(err)
             finally:
                 _current_ctx.reset(token)

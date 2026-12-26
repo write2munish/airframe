@@ -22,6 +22,7 @@ import logging
 import math
 import time
 from collections import OrderedDict
+from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Literal
 
 from airframe.governance import (
@@ -36,6 +37,7 @@ from airframe.governance import (
 from airframe.governance.errors import (
     DenialReason,
     _AllowAllTools,
+    _ExecutedResultFailure,
     validate_str_collection,
 )
 from airframe.harness import (
@@ -81,6 +83,30 @@ _LIST_TOOLS_MISS_REFRESH_SECONDS = 1.0
 _LIST_TOOLS_FAILURE_CACHE_SECONDS = 1.0
 
 logger = logging.getLogger("airframe")
+
+
+def _result_is_error(result: Any) -> bool:
+    """True when an MCP result reports tool failure as a value.
+
+    MCP tools do not raise for tool-level failures: the server
+    returns ``isError=true`` (``is_error`` on SDK objects) in a
+    normal result. Returning that value through the pipeline
+    recorded a success — ALLOW span, budget reconciled, stall
+    streak reset (reviewer item 83). Strictly ``True``: the spec
+    type is boolean, and a truthy string like ``"false"`` in a
+    benign payload must not flip a success into a failure.
+    """
+    if isinstance(result, dict):
+        return result.get("isError") is True or (
+            result.get("is_error") is True
+        )
+    for attr in ("isError", "is_error"):
+        try:
+            if getattr(result, attr, None) is True:
+                return True
+        except Exception:
+            continue  # a hostile property must not crash the call
+    return False
 
 
 class GovernedMCPSession:
@@ -421,7 +447,19 @@ class GovernedMCPSession:
             ))
 
         async def _forward(**kwargs: Any) -> Any:
-            return await self._session.call_tool(name, kwargs)
+            result = await self._session.call_tool(name, kwargs)
+            if _result_is_error(result):
+                # Executed failure reported as a value: raise so
+                # the pipeline records ERROR / books the estimate
+                # / counts the breaker, carrying the result so
+                # call_tool returns it unchanged (item 83). The
+                # message stays content-free — it lands in the
+                # audit span, result content must not.
+                raise _ExecutedResultFailure(
+                    f"MCP tool '{name}' returned isError=true",
+                    output=result,
+                )
+            return result
 
         # Only allowlisted names are registered: unknown-name spam
         # cannot grow the registry. Non-allowlisted calls are
@@ -462,7 +500,14 @@ class GovernedMCPSession:
             inflight[name] = inflight.get(name, 0) + 1
         try:
             return await self._harness.call(name, args)
-        except (GovernanceDenied, AuditWriteError, StallDetectedError) as err:
+        except (GovernanceDenied, StallDetectedError) as err:
+            if err.output is not None:
+                # The server's own isError result, already
+                # recorded as an executed failure: return it
+                # unchanged, not a rendered denial (item 83).
+                return err.output
+            return self._denial_result(err)
+        except AuditWriteError as err:
             return self._denial_result(err)
         finally:
             if pinned:
@@ -485,6 +530,7 @@ def govern_mcp_session(
     tracer: AirframeTracer | Literal[False] | None = None,
     trace: bool | AirframeTracer | None = None,
     audit_policy: AuditPolicy | None = None,
+    amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
     max_registered_tools: int = DEFAULT_MAX_REGISTERED_TOOLS,
     list_tools_cache_ttl_seconds: float = (
         DEFAULT_LIST_TOOLS_CACHE_TTL_SECONDS
@@ -506,6 +552,7 @@ def govern_mcp_session(
                 audit_policy if audit_policy is not None
                 else "fail_closed"
             ),
+            amount_arguments=amount_arguments,
         )
     else:
         warn_ignored_adapter_kwargs(
@@ -514,6 +561,7 @@ def govern_mcp_session(
             estimated_cost_usd=estimated_cost_usd,
             approval_gate=approval_gate, tracer=tracer, trace=trace,
             audit_policy=audit_policy,
+            amount_arguments=amount_arguments,
         )
     return GovernedMCPSession(
         session, harness,

@@ -33,7 +33,10 @@ import logging
 import math
 import threading
 import warnings
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any, Callable, Literal, ParamSpec, TypeVar, cast, get_args, get_origin, overload
 
 from pydantic import BaseModel
@@ -49,6 +52,11 @@ from airframe.governance import (
     HumanApprovalGate,
     StallDetectedError,
     StallDetector,
+)
+from airframe.governance.approval import (
+    _is_unrecognised_numeric_name,
+    _normalise_amount_argument_names,
+    _normalise_amount_arguments,
 )
 from airframe.governance.errors import (
     AuditPolicy,
@@ -418,6 +426,24 @@ def _is_near_miss(rule_tool: str, tool_name: str) -> bool:
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.8
 
 
+def _is_numeric_annotation(annotation: Any) -> bool:
+    """True for int/float/Decimal/Fraction annotations (incl.
+    Optional/Annotated/Union and string forms); bool is not money,
+    Any/dict/unknown stay silent rather than warn on a guess."""
+    if isinstance(annotation, str):
+        return annotation.strip().strip("'\"") in {
+            "int", "float", "Decimal", "Fraction",
+            "decimal.Decimal", "fractions.Fraction",
+        }
+    if annotation in (int, float, Decimal, Fraction):
+        return True
+    return any(
+        _is_numeric_annotation(arg)
+        for arg in get_args(annotation)
+        if arg is not type(None)
+    )
+
+
 class Harness:
     """Govern any callable tools through one pipeline (see module doc)."""
 
@@ -432,6 +458,7 @@ class Harness:
         stall_detector: StallDetector | None = None,
         trace: bool | AirframeTracer | None = None,
         audit_policy: AuditPolicy = "fail_closed",
+        amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
     ) -> None:
         # audit_policy (#65): "fail_closed" (default) refuses to
         # execute when the audit trace cannot be written;
@@ -450,6 +477,37 @@ class Harness:
             allowed_tools = list(validate_str_collection(
                 allowed_tools, "allowed_tools"
             ))
+        # Declared amount arguments (#81): validated up front, then
+        # merged into the gate (created here if none was supplied)
+        # so ceilings/step-up see money fields name detection
+        # cannot. Merging mutates a supplied gate's declarations —
+        # one policy object, no second copy to drift.
+        declared_amounts = _normalise_amount_arguments(amount_arguments)
+        if declared_amounts:
+            if approval_gate is None:
+                approval_gate = HumanApprovalGate(
+                    amount_arguments=declared_amounts
+                )
+            else:
+                for _tool, _names in declared_amounts.items():
+                    if _names:
+                        approval_gate.declare_amount_arguments(
+                            _tool, _names
+                        )
+                    else:
+                        approval_gate.amount_arguments.setdefault(
+                            _tool, ()
+                        )
+            if isinstance(allowed_tools, list):
+                for _tool in declared_amounts:
+                    if _tool not in allowed_tools:
+                        warnings.warn(
+                            f"amount_arguments tool {_tool!r} is not "
+                            f"in allowed_tools {allowed_tools}; the "
+                            f"declaration can never bind — check "
+                            f"for a typo",
+                            UserWarning, stacklevel=2,
+                        )
         if approval_gate is not None and isinstance(allowed_tools, list):
             for rule in approval_gate.rules:
                 if rule.tool not in allowed_tools:
@@ -474,6 +532,7 @@ class Harness:
         # instead of raising duplicate-registration (#70 round 6).
         self._wrapped: dict[tuple[int, str], tuple[Any, Any]] = {}
         self._rule_warned: set[tuple[str, str]] = set()
+        self._amount_warned: set[tuple[str, str]] = set()
         if tracer is not None:
             warnings.warn(
                 "Harness(tracer=...) is deprecated; use trace=... "
@@ -536,6 +595,108 @@ class Harness:
         runner = self.__dict__.get("runner")
         if runner is not None:
             runner.audit_policy = validated
+
+    @property
+    def amount_arguments(self) -> dict[str, tuple[str, ...]]:
+        """Declared amount arguments per tool (#81), a copy."""
+        return dict(self.runner.approval_gate.amount_arguments)
+
+    def _warn_undeclared_amount_params(
+        self, tool_name: str, func: Callable[..., Any]
+    ) -> None:
+        """Registration warning: numeric params no amount check sees.
+
+        Fires only when an amount-sensitive policy is configured —
+        a step-up threshold, or any amount declaration (the operator
+        opted into declaring, so an undeclared tool is likely an
+        omission) — and only for tools with no declaration entry.
+        Delegation ceilings are runtime objects, so that case warns
+        once at validation instead (gate). Unconditional warning
+        would flag every quantity/account_id on tools that never
+        move money; declaring the field, or ``[]`` for none,
+        silences it. Only numeric *annotations* warn: Any/dict/
+        unannotated parameters are unknown, not evidence.
+        """
+        gate = self.runner.approval_gate
+        if tool_name in gate.amount_arguments:
+            return
+        if (
+            gate.auth_method_amount_threshold is None
+            and not gate.amount_arguments
+        ):
+            return
+        try:
+            hints = __import__("typing").get_type_hints(func)
+        except Exception:
+            hints = getattr(func, "__annotations__", {}) or {}
+        rule_arguments = {
+            rule.argument for rule in gate.rules
+            if rule.tool == tool_name
+        }
+        for param in inspect.signature(func).parameters.values():
+            if param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
+                continue
+            annotation = hints.get(param.name, param.annotation)
+            if annotation is inspect.Parameter.empty:
+                continue
+            if (
+                not _is_numeric_annotation(annotation)
+                or not _is_unrecognised_numeric_name(param.name)
+                or param.name in rule_arguments
+                or param.name == gate.auth_method_amount_argument
+                or (tool_name, param.name) in self._amount_warned
+            ):
+                continue
+            self._amount_warned.add((tool_name, param.name))
+            warnings.warn(
+                f"tool {tool_name!r} parameter {param.name!r} is "
+                f"numeric but neither declared as an amount "
+                f"argument nor recognised by name detection; "
+                f"delegation ceilings and step-up thresholds "
+                f"cannot see it — declare it with "
+                f"@harness.govern(amount_argument={param.name!r}) "
+                f"if it is money, or amount_arguments="
+                f"{{{tool_name!r}: []}} if the tool moves no money",
+                UserWarning, stacklevel=3,
+            )
+
+    def _warn_declared_amount_typos(self, tool_name: str) -> None:
+        """Warn when a declared amount argument cannot exist (#81):
+        same typo shape as an ApprovalRule argument that the tool
+        does not have (nested fields/dotted paths checked)."""
+        declared = self.runner.approval_gate.declared_amount_arguments(
+            tool_name
+        )
+        if not declared or tool_name not in self.registry:
+            return
+        reg_tool = self.registry.get(tool_name)
+        if reg_tool.args_model.model_config.get("extra") == "allow":
+            return  # **kwargs tool: any argument is possible
+        names = set(reg_tool.args_model.model_fields)
+        paths = set(names)
+        seen: set[int] = set()
+        unknown_structure = False
+        for field_name, info in reg_tool.args_model.model_fields.items():
+            unknown_structure = _collect_annotation_names(
+                info.annotation, field_name, names, paths, seen
+            ) or unknown_structure
+        if unknown_structure:
+            return
+        for name in declared:
+            present = name in paths if "." in name else name in names
+            if present or (tool_name, name) in self._amount_warned:
+                continue
+            self._amount_warned.add((tool_name, name))
+            warnings.warn(
+                f"declared amount argument {name!r} is not a "
+                f"parameter of tool {tool_name!r} "
+                f"(parameters: {sorted(names)[:20]}); it can "
+                f"never bind — check for a typo",
+                UserWarning, stacklevel=3,
+            )
 
     def _warn_rule_argument_typos(
         self,
@@ -861,6 +1022,9 @@ class Harness:
                 trace_id=self.tracer.trace_id if self.tracer else None,
                 executed=result.executed,
                 no_side_effect=result.no_side_effect,
+                # Error-as-value result (MCP isError): adapters
+                # return it unchanged (reviewer item 83).
+                output=result.output,
             )
         self._settle_reservation(
             reservation, executed=True, success=True
@@ -919,6 +1083,7 @@ class Harness:
         func: Callable[_P, _R],
         name: str | None = None,
         requires_approval: bool = False,
+        amount_argument: str | Iterable[str] | None = None,
     ) -> Callable[_P, _R]:
         """Register and return a governed version of ``func``.
 
@@ -926,7 +1091,25 @@ class Harness:
         async stay async. Denials raise GovernanceDenied before the
         original executes. ``requires_approval=True`` always pauses
         for a human, whatever the tool is named.
+        ``amount_argument="xyz"`` declares the tool's money field
+        (#81) so delegation ceilings and step-up thresholds bind it
+        whatever it is named; several names may be given.
         """
+        # Validate before any registration side effect (#81).
+        declared_names = (
+            None if amount_argument is None
+            else _normalise_amount_argument_names(
+                amount_argument, "amount_argument"
+            )
+        )
+
+        def declare(tool: str) -> None:
+            if declared_names is not None:
+                gate = self.runner.approval_gate
+                if declared_names:
+                    gate.declare_amount_arguments(tool, declared_names)
+                else:
+                    gate.amount_arguments.setdefault(tool, ())
         already = getattr(func, "_airframe_governed_by", None)
         if already is self:
             # Wrapping twice double-governs (double approval,
@@ -935,6 +1118,9 @@ class Harness:
                 self._approval_required_tools.add(
                     name or getattr(func, "__name__", type(func).__name__)
                 )
+            declare(
+                name or getattr(func, "__name__", type(func).__name__)
+            )
             return func
         if already is not None:
             raise ValueError(
@@ -948,9 +1134,13 @@ class Harness:
             # duplicate-registration error (#70 round 6).
             if requires_approval:
                 self._approval_required_tools.add(tool_name)
+            declare(tool_name)
             return cast("Callable[_P, _R]", cached[1])
         self.registry.register(func, name=tool_name)
+        declare(tool_name)
         self._warn_rule_argument_typos(tool_name)
+        self._warn_declared_amount_typos(tool_name)
+        self._warn_undeclared_amount_params(tool_name, func)
         if requires_approval:
             self._approval_required_tools.add(tool_name)
         signature = inspect.signature(func)
@@ -1028,8 +1218,9 @@ class Harness:
         self, func: None = None, **kwargs: Any
     ) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]: ...
     def govern(self, func: Callable[..., Any] | None = None, **kwargs: Any) -> Any:
-        """Decorator: ``@harness.govern`` or
-        ``@harness.govern(requires_approval=True)``."""
+        """Decorator: ``@harness.govern``,
+        ``@harness.govern(requires_approval=True)`` or
+        ``@harness.govern(amount_argument="xyz")`` (#81)."""
         if func is not None:
             return self.wrap(func)
         return lambda f: self.wrap(f, **kwargs)

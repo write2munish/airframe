@@ -26,6 +26,7 @@ from airframe.governance import (
 from airframe.governance.errors import (
     AuditPolicy,
     _AllowAllTools,
+    _ExecutedResultFailure,
     format_validation_error,
     redact_argument_values,
     safe_json_dumps,
@@ -163,6 +164,7 @@ class ToolRunner:
         executed: bool,
         tool_name: str,
         no_side_effect: bool = False,
+        output: Any = None,
     ) -> None:
         if self.stall_detector is None:
             return
@@ -175,6 +177,10 @@ class ToolRunner:
             err.executed = executed
             err.tool_name = tool_name
             err.no_side_effect = no_side_effect
+            # Error-as-value result (MCP isError): the adapter
+            # returns it unchanged even when this failure trips
+            # the breaker (reviewer item 83).
+            err.output = output
             raise
 
     async def execute(
@@ -541,8 +547,21 @@ class ToolRunner:
                     pending.add_done_callback(_record_pending)
                 raise
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
+            # Error-as-value failure (MCP isError=true, OpenAI
+            # Agents default error string): the adapter forwarder
+            # raised _ExecutedResultFailure carrying the original
+            # result. It is an executed failure like any other —
+            # ERROR span, breaker counts, estimate booked (an
+            # error value carries no NoSideEffect attestation) —
+            # and the result rides back in ``output`` so the
+            # adapter returns it unchanged (reviewer item 83).
+            # Its message is adapter-written and content-free;
+            # never render the result itself into the span reason.
+            result_failure = isinstance(exec_err, _ExecutedResultFailure)
             err_str = redact_argument_values(
-                f"{type(exec_err).__name__}: {exec_err}", call_kwargs
+                str(exec_err) if result_failure
+                else f"{type(exec_err).__name__}: {exec_err}",
+                call_kwargs,
             )
             # Only the tool's own NoSideEffectError attestation
             # distinguishes bad-input-before-effect from
@@ -551,14 +570,20 @@ class ToolRunner:
             # It still records toward the stall breaker: refunding
             # budget must not remove the loop brake.
             no_side_effect = isinstance(exec_err, NoSideEffectError)
+            output = (
+                exec_err.output
+                if isinstance(exec_err, _ExecutedResultFailure)
+                else None
+            )
             self._record_stall(
                 canonical_sig, success=False, error_message=err_str,
                 executed=True, tool_name=tool_name,
-                no_side_effect=no_side_effect,
+                no_side_effect=no_side_effect, output=output,
             )
             return ToolExecutionResult(
                 tool_name=tool_name,
                 success=False,
+                output=output,
                 error=err_str,
                 latency_ms=elapsed_ms,
                 reason_code=DenialReason.EXECUTION_ERROR,

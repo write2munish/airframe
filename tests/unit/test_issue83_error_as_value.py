@@ -204,10 +204,25 @@ def test_openai_default_error_string_is_executed_failure(
         """Boom."""
         raise ValueError("kaboom")
 
+    # Marker-capable SDKs (>=0.23) distinguish a legitimate return
+    # of the exact default text; older SDKs set no marker and use
+    # a longer default string, so there the benign case is a
+    # near-miss string instead.
+    from agents import tool as sdk_tool
+
+    marker_capable = hasattr(
+        sdk_tool, "_DEFAULT_FAILURE_HANDLED_ATTR"
+    ) or hasattr(sdk_tool, "_consume_function_tool_default_failure")
+    echo_text = (
+        "An error occurred while running the tool."
+        if marker_capable
+        else "An error occurred while running the tool. (simulated)"
+    )
+
     @function_tool
     def echo(x: int) -> str:
         """Echo the SDK's default error text legitimately."""
-        return "An error occurred while running the tool."
+        return echo_text
 
     tracer = AirframeTracer(trace_dir=tmp_path / "traces")
     harness = Harness(
@@ -223,11 +238,15 @@ def test_openai_default_error_string_is_executed_failure(
         )
         return asyncio.run(tool.on_invoke_tool(ctx, '{"x": 1}'))
 
-    # Agent-visible result unchanged in both directions...
-    assert invoke(tools["boom"]) == (
+    # Agent-visible result unchanged in both directions. The
+    # SDK's default error text varies by version (older SDKs
+    # append "Please try again. Error: ..."), so assert the
+    # shared prefix, not the exact string.
+    boom_result = invoke(tools["boom"])
+    assert isinstance(boom_result, str)
+    assert boom_result.startswith(
         "An error occurred while running the tool.")
-    assert invoke(tools["echo"]) == (
-        "An error occurred while running the tool.")
+    assert invoke(tools["echo"]) == echo_text
     # ...but governance records failure vs success correctly.
     spans = {s.attributes["tool"]: s for s in _spans(tracer)}
     assert spans["boom"].status == "ERROR"
@@ -235,6 +254,33 @@ def test_openai_default_error_string_is_executed_failure(
     assert spans["boom"].attributes["reason_code"] == "execution_error"
     assert spans["echo"].status == "OK"
     assert spans["echo"].attributes["decision"] == "ALLOW"
+
+
+def test_openai_old_sdk_default_texts_detected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-marker SDKs: known default strings are failures,
+    near-miss benign text is not."""
+    from airframe.integrations import openai_agents
+
+    monkeypatch.setattr(
+        openai_agents, "_sdk_sets_failure_marker", lambda: False
+    )
+    ctx = SimpleNamespace()
+    for text in (
+        "An error occurred while running the tool.",
+        "An error occurred while running the tool. Please try again.",
+        "An error occurred while running the tool. "
+        "Please try again. Error: kaboom",
+    ):
+        assert openai_agents._is_sdk_default_failure(ctx, text)
+    for text in (
+        "An error occurred while running the tool. (simulated)",
+        "all good",
+        "",
+    ):
+        assert not openai_agents._is_sdk_default_failure(ctx, text)
+    assert not openai_agents._is_sdk_default_failure(ctx, {"ok": True})
 
 
 # --- LangGraph / CrewAI: raw callable raises, no error-as-value --------

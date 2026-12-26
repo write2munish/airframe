@@ -66,7 +66,43 @@ _current_ctx: contextvars.ContextVar[Any] = contextvars.ContextVar(
 # its string is indistinguishable from a real return value, so
 # that configuration still records success — documented in
 # docs/API.md.
+#
+# Older SDK versions (<0.23, still resolved in some environments)
+# set no marker and return a longer default string including the
+# exception text. When the marker attribute is absent entirely,
+# fall back to matching the known default strings across SDK
+# versions. On marker-capable SDKs the marker alone decides, so a
+# tool legitimately returning the default text still records
+# success there; on old SDKs that exact return is indistinguishable
+# and records failure (fail-closed).
 _SDK_DEFAULT_FAILURE_ATTR = "_function_tool_default_failure_handled"
+_SDK_DEFAULT_FAILURE_TEXTS = (
+    "An error occurred while running the tool.",
+    "An error occurred while running the tool. Please try again.",
+)
+_SDK_DEFAULT_FAILURE_PREFIX = (
+    "An error occurred while running the tool. Please try again. Error: "
+)
+
+
+def _sdk_sets_failure_marker() -> bool:
+    try:
+        from agents import tool as _sdk_tool
+    except Exception:
+        return False
+    return hasattr(_sdk_tool, "_DEFAULT_FAILURE_HANDLED_ATTR") or hasattr(
+        _sdk_tool, "_consume_function_tool_default_failure"
+    )
+
+
+def _is_sdk_default_failure(ctx: Any, result: Any) -> bool:
+    if getattr(ctx, _SDK_DEFAULT_FAILURE_ATTR, False):
+        return True
+    if _sdk_sets_failure_marker() or not isinstance(result, str):
+        return False
+    return result in _SDK_DEFAULT_FAILURE_TEXTS or result.startswith(
+        _SDK_DEFAULT_FAILURE_PREFIX
+    )
 
 
 def govern_tools(
@@ -130,7 +166,7 @@ def govern_tools(
             except Exception:
                 pass
             result = await original_invoke(ctx, safe_json_dumps(kwargs))
-            if getattr(ctx, _SDK_DEFAULT_FAILURE_ATTR, False):
+            if _is_sdk_default_failure(ctx, result):
                 raise _ExecutedResultFailure(
                     f"OpenAI Agents tool '{tool.name}' failed "
                     f"(SDK returned its default error result)",

@@ -480,12 +480,37 @@ class NoSideEffectError(ValueError):
     pass
 
 
+class _ExecutedResultFailure(GovernanceError):
+    """Internal: the tool ran and reported failure as a *value*.
+
+    Some frameworks never raise for a tool failure — MCP returns
+    ``isError=true`` in the result, the OpenAI Agents SDK returns
+    its default error string. An adapter forwarder that returns
+    that value normally makes the pipeline record a success: ALLOW
+    span, budget reconciled as success, stall streak reset
+    (reviewer item 83). The forwarder raises this instead, carrying
+    the original result in ``output`` so the adapter can return it
+    to the caller unchanged after the pipeline has recorded an
+    executed failure (ERROR span, estimate booked — no
+    NoSideEffect attestation is possible from an error value —
+    breaker counts it). The message must never embed result
+    content: it lands in the audit span's reason.
+    """
+
+    def __init__(self, message: str, *, output: Any = None) -> None:
+        super().__init__(message)
+        self.output = output
+
+
 class StallDetectedError(GovernanceError):
     """Raised when an agent is caught in an infinite loop or repetitive failure pattern.
 
     ``executed`` records whether the tool that tripped the detector
     had already run (charge-then-timeout) so adapters can render
     EXECUTED instead of a plain refusal inviting a blind retry.
+    ``output`` carries the tool's own error-as-value result (MCP
+    ``isError``) when the tripping failure reported one, so the
+    adapter returns it unchanged instead of a rendered denial.
     """
 
     def __init__(
@@ -495,6 +520,7 @@ class StallDetectedError(GovernanceError):
         executed: bool = False,
         tool_name: str | None = None,
         no_side_effect: bool = False,
+        output: Any = None,
     ) -> None:
         super().__init__(message)
         self.executed = executed
@@ -502,6 +528,7 @@ class StallDetectedError(GovernanceError):
         # The executed failure declared NoSideEffectError: budget
         # refunds and adapters must not warn of a standing effect.
         self.no_side_effect = no_side_effect
+        self.output = output
 
 
 class ApprovalRejectedError(GovernanceError):
@@ -534,7 +561,9 @@ class GovernanceDenied(GovernanceError):
 
     Structured: ``kind``/``reason_code`` (a :class:`DenialReason`),
     ``reason``, ``trace_id``, ``tool`` and ``arguments`` — never
-    string-match the message.
+    string-match the message. ``output`` is the tool's own
+    error-as-value result (MCP ``isError=true``) when an executed
+    failure reported one; adapters return it unchanged.
     """
 
     def __init__(
@@ -548,6 +577,7 @@ class GovernanceDenied(GovernanceError):
         trace_id: str | None = None,
         executed: bool = False,
         no_side_effect: bool = False,
+        output: Any = None,
     ) -> None:
         super().__init__(message)
         # One denial type: kind (alias reason_code), reason, trace_id.
@@ -565,3 +595,4 @@ class GovernanceDenied(GovernanceError):
         # Tool attested NoSideEffectError: ran, rejected its input,
         # nothing happened — budget refunded, retry is safe.
         self.no_side_effect = no_side_effect
+        self.output = output

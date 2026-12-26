@@ -111,9 +111,47 @@ money tokens bind even before a count-style ending
 positions. Metadata names ending in a descriptor token are not
 amounts (`price_id`, `total_count`, `amount_type`,
 `amount_currency`, `total_pages`, `max_value`, `minor_version`).
-Auto-detection is a heuristic: set `amount_argument=` on a
-delegation / step-up gate when the amount field is known, so
-safety does not depend on name-guessing.
+Auto-detection is a heuristic, and a money parameter with an
+unrecognised name is invisible to it. Declare the field per tool
+instead of hoping the name list grows to cover it (#81):
+
+```python
+harness = Harness(
+    allowed_tools=["refund_payment"],
+    amount_arguments={"refund_payment": "xyz"},  # xyz is the money
+    approval_gate=HumanApprovalGate(
+        allowed_auth_methods={"passkey"},
+        auth_method_amount_threshold=10_000),
+    approval_callback=...)
+
+@harness.govern(amount_argument="xyz")   # or declare at the tool
+def refund_payment(xyz: float) -> dict: ...
+```
+
+Declared fields always bind — delegation ceilings, step-up
+thresholds and the non-finite-amount check — whatever they are
+named, nested or dotted (`"payment.xyz"`); several names per tool
+may be declared, and name detection remains the fallback for
+everything else (a recognised `amount_inr` beside a declared `xyz`
+still binds, the largest by magnitude). `HumanApprovalGate`
+accepts the same `amount_arguments=` mapping, every adapter's
+`govern_tools` / `govern_mcp_session` forwards it, and
+`harness.amount_arguments` reads the merged declaration back.
+`Delegation(amount_argument=...)` /
+`auth_method_amount_argument=` still pin one explicit field and
+suppress auto-detection, but declared fields bind beside them.
+An `ApprovalRule` already names its argument explicitly, so
+declarations do not rewrite rules. The budget estimate
+(`estimated_cost_usd`) is a flat per-call cost, not derived from
+the transaction amount, so declarations do not change it.
+Invalid declarations (a bare string instead of the mapping, blank
+or non-string names) raise `ValueError` at construction.
+`amount_arguments={"tool": []}` declares the tool moves no money.
+When an amount policy is in play — a step-up threshold or any
+declaration at registration, a delegation ceiling at validation —
+a numeric parameter that is neither declared nor recognised warns
+once, naming the declaration to add; tools with a declaration
+entry, and harnesses with no amount policy, stay silent.
 Minor units compare raw, auto-detected or explicitly named -
 set thresholds/ceilings in the units the tool actually sends
 (`ApprovalRule(..., "amount_cents", gt=500_000)` for 5,000.00).
@@ -368,7 +406,15 @@ double-executes (#70). `GovernanceDenied.executed` carries the
 same distinction programmatically. On MCP, an executed-but-
 unaudited success returns `isError: False` with the EXECUTED text
 so clients do not treat it as a tool error and retry; denials and
-executed-but-failed calls return `isError: True`. `harness.flush()` fsyncs buffered
+executed-but-failed calls return `isError: True`. A server result
+with `isError: true` is an executed failure, not a success: the
+span records `ERROR`/`execution_error`, the budget estimate is
+booked (an error value carries no `NoSideEffectError`
+attestation), and the stall breaker counts it — while the caller
+still receives the server's result unchanged. The OpenAI Agents
+adapter does the same for the SDK's default error string; a
+custom `failure_error_function` string is indistinguishable from
+a real return value and still records success. `harness.flush()` fsyncs buffered
 spans; `harness.close()` flushes and closes (idempotent, no-op with
 `trace=False`; `Harness` is also a context manager).
 
@@ -404,7 +450,7 @@ airframe report   # denials by kind/tool/reason (--json for CI)
 
 ## OpenAI Agents SDK
 
-`airframe.integrations.openai_agents.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., trace=..., audit_policy=...)`
+`airframe.integrations.openai_agents.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., trace=..., audit_policy=..., amount_arguments=...)`
 (extra: `airframe-harness[openai-agents]`) returns governed copies of
 function tools for an `Agent`. Denied calls never execute; the agent
 receives a `DENIED by Airframe governance: ...` result. See
@@ -412,7 +458,7 @@ receives a `DENIED by Airframe governance: ...` result. See
 
 ## CrewAI
 
-`airframe.integrations.crewai.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., trace=..., audit_policy=...)`
+`airframe.integrations.crewai.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., trace=..., audit_policy=..., amount_arguments=...)`
 (extra: `airframe-harness[crewai]`) returns governed copies of CrewAI
 tools. Denied calls never execute; the agent receives a
 `DENIED by Airframe governance: ...` result. See

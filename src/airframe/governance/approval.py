@@ -8,6 +8,7 @@ import math
 import numbers
 import re
 import time
+import warnings
 from asyncio import CancelledError
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
@@ -405,6 +406,28 @@ def _is_amount_key(name: str) -> bool:
     return len(tokens) >= 2 and tokens[-1] in _CURRENCY_TOKENS
 
 
+def _is_unrecognised_numeric_name(name: str) -> bool:
+    """True when name detection has no opinion about a name at all.
+
+    The undeclared-amount warning (#81) targets exactly this:
+    ``xyz`` could be money and nothing can see it. Names the
+    heuristic already judged benign (``price_id``, ``total_pages``,
+    ``max_value``, ``quantity``, ``account_id``) carry a known
+    token and must not warn — warning on them is the noise that
+    teaches operators to ignore warnings.
+    """
+    if _is_amount_key(name):
+        return False
+    known = (
+        _AMOUNT_TOKENS | _SECONDARY_MONEY_TOKENS | _NON_AMOUNT_TOKENS
+        | _NON_AMOUNT_SUFFIX_TOKENS | _CURRENCY_TOKENS
+        | _COUNT_TOTAL_PREFIXES | _VALUE_CONFIG_PREFIXES
+        | {"total", "sum", "value", "minor", "per", "of", "check"}
+    )
+    tokens = _name_tokens(name)
+    return bool(tokens) and not any(t in known for t in tokens)
+
+
 @dataclass
 class _ArgumentScan:
     """One traversal of a call's arguments, shared by every rule /
@@ -552,29 +575,118 @@ def _find_argument_values(
     return list(scan.by_name.get(argument, ()))
 
 
+def _normalise_amount_argument_names(
+    value: Any, field: str
+) -> tuple[str, ...]:
+    """One tool's declared amount argument(s) -> tuple of names.
+
+    A single name (``"xyz"``) or an iterable of names
+    (``["xyz", "payment.abc"]``). An empty iterable is an explicit
+    "this tool has no amount argument" declaration. Anything else —
+    bytes, non-string entries, blank names — raises ``ValueError``
+    at configuration time instead of silently never binding (#81).
+    """
+    if isinstance(value, str):
+        names: Iterable[Any] = (value,)
+    elif isinstance(value, (bytes, bytearray)) or value is None:
+        raise ValueError(
+            f"{field} must be an argument name or iterable of names, "
+            f"got {type(value).__name__}"
+        )
+    else:
+        try:
+            names = tuple(value)
+        except TypeError:
+            raise ValueError(
+                f"{field} must be an argument name or iterable of "
+                f"names, got {type(value).__name__}"
+            ) from None
+    normalised: list[str] = []
+    for name in names:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"{field} entries must be non-empty strings, "
+                f"got {name!r}"
+            )
+        if name not in normalised:
+            normalised.append(name)
+    return tuple(normalised)
+
+
+def _normalise_amount_arguments(
+    value: Any, field: str = "amount_arguments"
+) -> dict[str, tuple[str, ...]]:
+    """``{tool: name | [names]}`` declaration mapping, validated.
+
+    A bare string / list is not a mapping: ``amount_arguments="xyz"``
+    would otherwise iterate characters or guess a tool, so it
+    raises ``ValueError`` (#81, same fail-closed shape as the
+    bare-string policy collections in #70).
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            f"{field} must be a mapping of tool name to amount "
+            f"argument name(s), e.g. {{'refund_payment': 'xyz'}}, "
+            f"got {type(value).__name__}"
+        )
+    normalised: dict[str, tuple[str, ...]] = {}
+    for tool, names in value.items():
+        if not isinstance(tool, str) or not tool.strip():
+            raise ValueError(
+                f"{field} keys must be non-empty tool names, "
+                f"got {tool!r}"
+            )
+        normalised[tool] = _normalise_amount_argument_names(
+            names, f"{field}[{tool!r}]"
+        )
+    return normalised
+
+
 def _amount_values(
     arguments: dict[str, Any],
     amount_argument: str | None,
     scan: _ArgumentScan | None = None,
+    declared: Iterable[str] = (),
 ) -> list[tuple[str, Any]]:
-    """(name, value) amount candidates: the named argument (nested
-    included), or every amount-like field at any depth. Auto-detected
-    bools are not amounts (``fee_waived=True`` must not read as an
-    unverifiable fee); an explicitly named bool still fails closed."""
+    """(name, value) amount candidates for a call.
+
+    Declared amount arguments (#81) bind whatever they are named —
+    a money field called ``xyz`` is invisible to name detection.
+    Candidate set: an explicitly named argument
+    (``Delegation.amount_argument`` / ``auth_method_amount_argument``)
+    plus the tool's declared names; with neither explicit name,
+    declared names union with every amount-like field at any depth
+    (name detection stays as the fallback). An explicit name still
+    suppresses auto-detection, as before: the operator pinned the
+    field, so a recognised sibling (a fee beside the principal)
+    does not bind. Auto-detected bools are not amounts
+    (``fee_waived=True`` must not read as an unverifiable fee); an
+    explicitly named or declared bool still fails closed.
+    """
+    declared_names = tuple(declared)
+    named = ([amount_argument] if amount_argument else []) + [
+        name for name in declared_names if name != amount_argument
+    ]
+    values: list[tuple[str, Any]] = [
+        (name, v)
+        for name in named
+        for v in _find_argument_values(arguments, name, scan)
+    ]
     if amount_argument:
-        return [
-            (amount_argument, v)
-            for v in _find_argument_values(arguments, amount_argument, scan)
-        ]
+        return values
     if scan is None:
         scan = _scan_arguments(arguments)
-    return [
+    declared_plain = {n for n in declared_names if "." not in n}
+    values.extend(
         (k, v)
         for k, found in scan.by_name.items()
-        if _is_amount_key(k)
+        if k not in declared_plain and _is_amount_key(k)
         for v in found
         if not isinstance(v, bool)
-    ]
+    )
+    return values
 
 
 @dataclass(frozen=True)
@@ -896,6 +1008,15 @@ class HumanApprovalGate:
     and rule allowlists intersect. When an allowlist applies, an
     approval presenting no method — including a plain bool callback —
     denies fail-closed.
+
+    Declared amount arguments (#81): name detection is a heuristic,
+    so a money parameter with an unrecognised name (``xyz``) is
+    invisible to delegation ceilings and step-up thresholds.
+    ``amount_arguments={"refund_payment": "xyz"}`` declares the
+    field per tool (a name, or several names; ``[]`` declares the
+    tool has none); declared fields always bind, name detection
+    remains the fallback for everything else. ``Harness`` exposes
+    the same mapping plus ``@harness.govern(amount_argument="xyz")``.
     """
 
     DEFAULT_SENSITIVE_PATTERNS = [
@@ -918,6 +1039,7 @@ class HumanApprovalGate:
         allowed_auth_methods: Iterable[str] | None = None,
         auth_method_amount_threshold: float | None = None,
         auth_method_amount_argument: str | None = None,
+        amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
         _clock: Callable[[], float] = time.time,
     ) -> None:
         # Strict configured numbers (#70): bool/str/non-finite raise
@@ -995,7 +1117,83 @@ class HumanApprovalGate:
         self.allowed_auth_methods = _normalise_auth_methods(allowed_auth_methods)
         self.auth_method_amount_threshold = normalised_threshold
         self.auth_method_amount_argument = auth_method_amount_argument
+        # Declared amount arguments per tool (#81), validated like
+        # every other policy collection: a bare string mapping or
+        # blank name raises instead of silently never binding.
+        self.amount_arguments = _normalise_amount_arguments(amount_arguments)
+        self._undeclared_amount_warned: set[tuple[str, str]] = set()
         self._clock = _clock
+
+    def declared_amount_arguments(
+        self, tool_name: str | None
+    ) -> tuple[str, ...]:
+        """Declared amount argument names for a tool (#81)."""
+        if tool_name is None:
+            return ()
+        return self.amount_arguments.get(tool_name, ())
+
+    def declare_amount_arguments(
+        self, tool_name: str, argument: str | Iterable[str]
+    ) -> tuple[str, ...]:
+        """Declare (merge) a tool's amount argument(s) at runtime.
+
+        Used by ``Harness(amount_arguments=...)`` merging into a
+        supplied gate and by ``@harness.govern(amount_argument=...)``
+        at registration. Returns the tool's full declaration.
+        """
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            raise ValueError("tool_name must be a non-empty string")
+        names = _normalise_amount_argument_names(
+            argument, f"amount_argument for tool {tool_name!r}"
+        )
+        merged = list(self.amount_arguments.get(tool_name, ()))
+        for name in names:
+            if name not in merged:
+                merged.append(name)
+        self.amount_arguments[tool_name] = tuple(merged)
+        return self.amount_arguments[tool_name]
+
+    def _warn_undeclared_numeric_arguments(
+        self, tool_name: str | None, arguments: dict[str, Any]
+    ) -> None:
+        """Warn once about numeric arguments no amount check can see.
+
+        Only called when an amount-sensitive policy is actually in
+        play (a delegation ceiling at validation time; step-up is
+        warned at registration by the Harness), and only for tools
+        with no declaration at all — declaring the money field, or
+        ``[]`` for none, is the operator's assertion and silences
+        it. Warning unconditionally would flag every ``quantity`` /
+        ``account_id`` in every tool that never moves money.
+        """
+        if tool_name is None or tool_name in self.amount_arguments:
+            return
+        rule_arguments = {
+            rule.argument for rule in self.rules
+            if rule.tool == tool_name
+        }
+        for name, value in arguments.items():
+            if (
+                not isinstance(name, str)
+                or isinstance(value, bool)
+                or not isinstance(value, (numbers.Real, Decimal))
+                or not _is_unrecognised_numeric_name(name)
+                or name in rule_arguments
+                or name == self.auth_method_amount_argument
+                or (tool_name, name) in self._undeclared_amount_warned
+            ):
+                continue
+            self._undeclared_amount_warned.add((tool_name, name))
+            warnings.warn(
+                f"tool {tool_name!r} argument {name!r} is numeric "
+                f"but neither declared as an amount argument nor "
+                f"recognised by name detection; delegation ceilings "
+                f"and step-up thresholds cannot see it — declare it "
+                f"with amount_arguments={{{tool_name!r}: {name!r}}} "
+                f"if it is money, or amount_arguments="
+                f"{{{tool_name!r}: []}} if the tool moves no money",
+                UserWarning, stacklevel=3,
+            )
 
     @staticmethod
     def _normalise(name: str) -> str:
@@ -1031,11 +1229,13 @@ class HumanApprovalGate:
                 rule.matches(name, arguments, scan) for rule in self.rules
             ):
                 return True
-            return self._step_up_triggered(arguments, scan)
+            return self._step_up_triggered(arguments, scan, name)
         return False
 
     def _step_up_triggered(
-        self, arguments: dict[str, Any], scan: _ArgumentScan | None = None
+        self, arguments: dict[str, Any],
+        scan: _ArgumentScan | None = None,
+        tool_name: str | None = None,
     ) -> bool:
         """True when the auth-method amount threshold demands approval.
 
@@ -1058,7 +1258,7 @@ class HumanApprovalGate:
         if scan is None:
             scan = _scan_arguments(arguments)
         amount = self._call_amount(
-            self.auth_method_amount_argument, arguments, scan
+            self.auth_method_amount_argument, arguments, scan, tool_name
         )
         if amount is not None:
             return abs(amount) > self.auth_method_amount_threshold
@@ -1067,7 +1267,8 @@ class HumanApprovalGate:
         return scan.truncated or any(
             value is not None
             for _name, value in _amount_values(
-                arguments, self.auth_method_amount_argument, scan
+                arguments, self.auth_method_amount_argument, scan,
+                self.declared_amount_arguments(tool_name),
             )
         )
 
@@ -1228,7 +1429,8 @@ class HumanApprovalGate:
                 narrow(self.allowed_auth_methods)
             else:
                 amount = self._call_amount(
-                    self.auth_method_amount_argument, arguments, scan
+                    self.auth_method_amount_argument, arguments, scan,
+                    tool_name,
                 )
                 if (
                     amount is None
@@ -1274,7 +1476,10 @@ class HumanApprovalGate:
         # A non-finite amount compares False against every ceiling and
         # threshold, so it can never be verified — deny it outright,
         # delegation or not.
-        for name, value in _amount_values(arguments, None, scan):
+        for name, value in _amount_values(
+            arguments, None, scan,
+            self.declared_amount_arguments(tool_name),
+        ):
             if self._is_nonfinite_amount(value):
                 deny(
                     f"amount argument '{name}' is not a finite number; "
@@ -1362,8 +1567,9 @@ class HumanApprovalGate:
             _ceiling = _coerce_amount(delegation.max_amount)
             if _ceiling is None or not math.isfinite(_ceiling):
                 deny("delegation max_amount is not a finite number", DenialReason.DELEGATION_CEILING)
+            self._warn_undeclared_numeric_arguments(tool_name, arguments)
             amount = self._call_amount(
-                delegation.amount_argument, arguments, scan
+                delegation.amount_argument, arguments, scan, tool_name
             )
             if amount is None:
                 deny(
@@ -1383,23 +1589,30 @@ class HumanApprovalGate:
     def _is_nonfinite_amount(value: Any) -> bool:
         return _is_nonfinite_number(value)
 
-    @staticmethod
     def _call_amount(
+        self,
         amount_argument: str | None,
         arguments: dict[str, Any],
         scan: _ArgumentScan | None = None,
+        tool_name: str | None = None,
     ) -> float | None:
+        declared = self.declared_amount_arguments(tool_name)
         if scan is None:
             scan = _scan_arguments(arguments)
+        named = ([amount_argument] if amount_argument else []) + list(declared)
         if scan.truncated and not (
-            amount_argument and "." in amount_argument
+            amount_argument and named
+            and all("." in name for name in named)
         ):
             # An uninspectable part of the payload could hold a
-            # larger amount: unverifiable, fail closed. (An exact
-            # dotted path is verified by construction.)
+            # larger amount: unverifiable, fail closed. (Exact
+            # dotted paths, with auto-detection suppressed by an
+            # explicit name, are verified by construction.)
             return None
         amounts: list[float] = []
-        for name, raw in _amount_values(arguments, amount_argument, scan):
+        for name, raw in _amount_values(
+            arguments, amount_argument, scan, declared
+        ):
             amount = _coerce_amount(raw)
             if amount is None:
                 return None

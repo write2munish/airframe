@@ -68,6 +68,12 @@ def refund_payment(account_id: str, amount_inr: float) -> dict: ...
 # <=5000 runs; >5000 needs a human; denials raise GovernanceDenied(kind=...)
 ```
 
+Money field with a name detection cannot recognise (`xyz`)?
+Declare it — `Harness(..., amount_arguments={"refund_payment": "xyz"})`
+or `@harness.govern(amount_argument="xyz")` — and delegation
+ceilings / step-up thresholds bind it whatever it is called;
+name detection remains the fallback.
+
 Dry-run policy without executing: `harness.check("refund_payment", {...})`
 returns the decision and reason. Audit tracing is on by default:
 local JSONL under `.airframe/traces/` in the working directory

@@ -7,6 +7,20 @@ All notable changes to Airframe are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Declared amount arguments (#81): name detection is a heuristic,
+  so a money parameter with an unrecognised name was invisible to
+  delegation ceilings and step-up thresholds.
+  `Harness(amount_arguments={"refund_payment": "xyz"})`,
+  `@harness.govern(amount_argument="xyz")` /
+  `wrap(..., amount_argument=...)`, the same mapping on
+  `HumanApprovalGate`, and forwarding from every adapter declare
+  the field per tool (several names, nested/dotted paths, `[]`
+  for none); declared fields always bind, name detection remains
+  the fallback, and invalid declarations raise `ValueError` at
+  construction. A numeric parameter neither declared nor
+  recognised warns once when an amount policy is in play
+  (step-up/declaration at registration, delegation ceiling at
+  validation).
 - Denial report (#51): `airframe report [path] [--json] [--top N]`
   and `airframe.report.build_denial_report(paths)` aggregate audit
   traces into decisions and denials by `reason_code` kind, tool and
@@ -80,6 +94,15 @@ All notable changes to Airframe are documented here. The format follows
     open in #65 (workflow-file edit).
 
 ### Fixed
+- Reviewer item 83: MCP tool failures are values, not exceptions
+  — a server result with `isError=true` was forwarded through the
+  pipeline as a success (ALLOW span, budget reconciled, stall
+  streak reset, denial report blind). It now records an executed
+  failure (ERROR span, estimate booked, breaker counts) while the
+  caller still receives the server's result unchanged. Same fix
+  for the OpenAI Agents SDK's default error string; LangGraph and
+  CrewAI register the raw callable, which raises, and were
+  verified not to share the pattern.
 - Reviewer round 8 (#70 items 79-80): amount-name detection
   checked count-style endings (item/page/record/line) before
   strong money tokens and bound `total`/`value` only in narrow

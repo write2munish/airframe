@@ -184,5 +184,36 @@ def report(
             )
 
 
+@app.command()
+def check(
+    path: str = typer.Argument(..., help="Policy file (.yaml, .yml, or .json) to validate."),
+) -> None:
+    """Validate a policy.yaml / policy.json file without executing any tools."""
+    from airframe.policy import build_harness_from_policy, load_policy
+
+    try:
+        config = load_policy(path)
+        build_harness_from_policy(config, trace=False)
+    except Exception as err:
+        console.print(f"[red]Invalid policy:[/red] {markup_escape(str(err))}")
+        raise typer.Exit(code=1) from err
+    allowed = (
+        "ALLOW_ALL_TOOLS"
+        if config.allowed_tools == "ALLOW_ALL_TOOLS"
+        else f"{len(config.allowed_tools)} tool(s)"
+    )
+    console.print(f"[green]Valid policy:[/green] {markup_escape(path)}")
+    if config.version:
+        console.print(f"  version: {markup_escape(config.version)}")
+    console.print(f"  allowed_tools: {allowed}")
+    console.print(f"  approval rules: {len(config.approval.rules)}")
+    console.print(f"  audit_policy: {config.audit_policy}")
+    if config.budget is not None:
+        console.print(
+            f"  budget: max_tokens={config.budget.max_tokens}, "
+            f"max_cost_usd={config.budget.max_cost_usd}"
+        )
+
+
 if __name__ == "__main__":
     app()

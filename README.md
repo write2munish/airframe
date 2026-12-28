@@ -115,10 +115,11 @@ Airframe is **not** an orchestration framework — it is the governance layer ar
 ## CLI
 
 ```bash
-airframe demo        # flagship denial proof, 0 API keys
-airframe info        # version and governance surface
-airframe trace       # latest audit trace tree (--json for CI)
-airframe report      # aggregate denials by kind/tool/reason (--json for CI)
+airframe demo              # flagship denial proof, 0 API keys
+airframe info              # version and governance surface
+airframe check policy.yaml # validate a policy.yaml / policy.json file
+airframe trace             # latest audit trace tree (--json for CI)
+airframe report            # aggregate denials by kind/tool/reason (--json for CI)
 ```
 
 ## Examples (0 API keys unless noted)
@@ -130,6 +131,7 @@ airframe report      # aggregate denials by kind/tool/reason (--json for CI)
 | [`openai_agents_governance.py`](examples/openai_agents_governance.py) | Governance mounted on OpenAI Agents SDK tools |
 | [`crewai_governance.py`](examples/crewai_governance.py) | Governance mounted on CrewAI tools |
 | [`payments_agent_denial.py`](examples/payments_agent_denial.py) | Allowlist, approval, and budget denials |
+| [`policy_from_yaml.py`](examples/policy_from_yaml.py) | Load allowlist, rules, and budget from [`policy.yaml`](examples/policy.yaml) (`[yaml]` extra) |
 | [`identity_bound_approval.py`](examples/identity_bound_approval.py) | Approver identity, delegations, and stale-auth denials |
 | [`budget_and_traces.py`](examples/budget_and_traces.py) | Atomic budget lifecycle + audit traces |
 | [`budget_reservation_expiry.py`](examples/budget_reservation_expiry.py) | Hung budget hold expires on TTL with audit event |
@@ -139,6 +141,20 @@ airframe report      # aggregate denials by kind/tool/reason (--json for CI)
 | [`denial_report.py`](examples/denial_report.py) | Aggregate denials from audit traces (`airframe report`) |
 
 ## Advanced configuration
+
+<details>
+<summary><strong>Policy as config (<code>policy.yaml</code> / <code>policy.json</code>)</strong></summary>
+
+Install the optional extra with `pip install 'airframe-harness[yaml]'` (JSON works with stdlib only), then load the same `Harness`, `HumanApprovalGate`, `ApprovalRule`, `BudgetTracker`, and `StallDetector` objects from a reviewed config file:
+
+```python
+from airframe import Harness
+
+harness = Harness.from_policy("examples/policy.yaml", approval_callback=lambda req: False)
+```
+
+Unknown keys, duplicate keys, string-encoded numbers, and negative budgets fail loudly. Validate in CI with `airframe check examples/policy.yaml`.
+</details>
 
 <details>
 <summary><strong>Declared amount fields & strict mode</strong></summary>

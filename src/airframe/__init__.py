@@ -31,6 +31,7 @@ from airframe.governance import (
 )
 from airframe.guards import ExecutableGuard, GuardViolationError, PayloadBounds
 from airframe.harness import GovernanceDecision, GovernanceDenied, Harness
+from airframe.policy import PolicyConfig, load_policy
 from airframe.sensors import (
     ExitCodeSensor,
     JudgeRubric,
@@ -79,6 +80,7 @@ __all__ = [
     "KeywordSensor",
     "ModelJudgeSensor",
     "PayloadBounds",
+    "PolicyConfig",
     "PresidioPIISensor",
     "PythonASTSensor",
     "RegexSensor",
@@ -95,4 +97,5 @@ __all__ = [
     "ToolRunner",
     "UnclassifiedNumericPolicy",
     "__version__",
+    "load_policy",
 ]

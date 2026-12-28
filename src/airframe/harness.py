@@ -595,6 +595,33 @@ class Harness:
             # So reservation-expiry events land in the same audit trace.
             budget.tracer = resolved_tracer
         self.estimated_cost_usd = estimated_cost_usd
+        self.policy_version: str | None = None
+
+    @classmethod
+    def from_policy(
+        cls,
+        path: str | Any,
+        *,
+        approval_callback: Callable[[ApprovalRequest], bool | ApprovalDecision] | None = None,
+        trace: bool | AirframeTracer | None = None,
+        budget: BudgetTracker | None = None,
+        stall_detector: StallDetector | None = None,
+        audit_policy: AuditPolicy | None = None,
+    ) -> "Harness":
+        """Build a :class:`Harness` from a strict YAML or JSON policy file (#34)."""
+        from airframe.policy import build_harness_from_policy, load_policy
+
+        config = load_policy(path)
+        harness: Harness = build_harness_from_policy(
+            config,
+            approval_callback=approval_callback,
+            trace=trace,
+            budget=budget,
+            stall_detector=stall_detector,
+            audit_policy=audit_policy,
+        )
+        harness.policy_version = config.version
+        return harness
 
     @property
     def audit_policy(self) -> AuditPolicy:

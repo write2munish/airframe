@@ -269,9 +269,15 @@ class GovernedMCPSession:
         try:
             from mcp.types import CallToolResult, TextContent
 
-            # is_error/isError kwarg name varies by SDK version.
+            # is_error/isError field name varies by SDK version:
+            # newer SDKs renamed the attribute to is_error, and
+            # model_validate may not accept the other spelling
+            # as an alias, silently dropping the flag. Use
+            # whichever field this SDK actually declares.
+            fields = getattr(CallToolResult, "model_fields", {})
+            error_key = "is_error" if "is_error" in fields else "isError"
             return CallToolResult.model_validate(
-                {"isError": is_error,
+                {error_key: is_error,
                  "content": [TextContent(type="text", text=text)]}
             )
         except ImportError:

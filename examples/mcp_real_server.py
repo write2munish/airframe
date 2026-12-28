@@ -32,7 +32,7 @@ from typing import Any
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from airframe import ApprovalRule, BudgetTracker, HumanApprovalGate
+from airframe import AirframeTracer, ApprovalRule, BudgetTracker, HumanApprovalGate
 from airframe.integrations.mcp import govern_mcp_session
 
 
@@ -108,8 +108,13 @@ def _is_error(result: Any) -> bool:
     )
 
 
-async def run_demo() -> dict[str, Any]:
+async def run_demo(trace_dir: Path | None = None) -> dict[str, Any]:
     """Connect to the real stdio MCP payments server and exercise denials."""
+    tracer = (
+        AirframeTracer(trace_dir=trace_dir)
+        if trace_dir is not None
+        else AirframeTracer()
+    )
     with tempfile.TemporaryDirectory(prefix="airframe_mcp_") as tmp_dir:
         log_path = Path(tmp_dir) / "server_executed.jsonl"
         server_params = StdioServerParameters(
@@ -131,7 +136,7 @@ async def run_demo() -> dict[str, Any]:
                     approval_callback=lambda _req: False,
                     budget=BudgetTracker(max_cost_usd=0.15),
                     estimated_cost_usd=0.05,
-                    trace=False,
+                    trace=tracer,
                 )
 
                 checks: list[tuple[str, str, dict[str, Any]]] = [
@@ -169,6 +174,7 @@ async def run_demo() -> dict[str, Any]:
                         "text": _result_text(res),
                     }
 
+        tracer.flush()
         executed: list[dict[str, Any]] = []
         if log_path.exists():
             executed = [
@@ -176,7 +182,11 @@ async def run_demo() -> dict[str, Any]:
                 for line in log_path.read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
-        return {"results": results, "server_executed": executed}
+        return {
+            "results": results,
+            "server_executed": executed,
+            "trace_path": getattr(tracer, "trace_file", None),
+        }
 
 
 async def main() -> None:
@@ -188,6 +198,7 @@ async def main() -> None:
     for call in outcome["server_executed"]:
         print(f"  - {call['tool']}({call['arguments']})")
     print("(High-value refund, delete_customer_record, and over-budget call never arrived.)")
+    print("audit trace: airframe trace")
 
 
 if __name__ == "__main__":

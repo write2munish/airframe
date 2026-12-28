@@ -448,11 +448,13 @@ def test_crewai_raising_tool_is_executed_failure(
 # ---------------------------------------------------------------------------
 
 
-def test_issue44_real_mcp_stdio_payments_example() -> None:
+def test_issue44_real_mcp_stdio_payments_example(tmp_path: Path) -> None:
     """Exercise examples/mcp_real_server.py against a real MCP subprocess."""
     import asyncio
     import importlib.util
-    from pathlib import Path
+    import json
+    import os
+    import stat
 
     pytest.importorskip("mcp")
 
@@ -462,7 +464,8 @@ def test_issue44_real_mcp_stdio_payments_example() -> None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    outcome = asyncio.run(mod.run_demo())
+    trace_dir = tmp_path / "traces"
+    outcome = asyncio.run(mod.run_demo(trace_dir=trace_dir))
     results = outcome["results"]
 
     assert results["allow_balance"]["is_error"] is False
@@ -483,3 +486,16 @@ def test_issue44_real_mcp_stdio_payments_example() -> None:
         "get_balance",
     ]
     assert executed[1]["arguments"]["amount_inr"] == 450.0
+
+    # Verify audit JSONL trace was written cleanly with no secret/arg value leaks.
+    trace_files = list(trace_dir.glob("*.jsonl"))
+    assert len(trace_files) == 1
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(trace_files[0]).st_mode) == 0o600
+    raw = trace_files[0].read_text(encoding="utf-8")
+    spans = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    assert len(spans) == 6
+    decisions = [s["attributes"]["decision"] for s in spans]
+    assert decisions == ["ALLOW", "ALLOW", "DENY", "DENY", "ALLOW", "DENY"]
+    for leaked in ("acct_42", "acct_99", "cust_7", "damaged item", "unverified claim"):
+        assert leaked not in raw

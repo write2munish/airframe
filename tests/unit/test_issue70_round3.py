@@ -70,7 +70,7 @@ async def test_mcp_execution_error_and_stall_read_executed() -> None:
     def text_of(result: Any) -> tuple[bool, str]:
         if isinstance(result, dict):
             return result["isError"], result["content"][0]["text"]
-        return result.isError, result.content[0].text
+        return getattr(result, "is_error", getattr(result, "isError", None)), result.content[0].text
 
     is_error, text = text_of(await governed.call_tool("charge", {"amount": 5}))
     assert is_error is True
@@ -112,7 +112,7 @@ async def test_mcp_executed_success_is_not_error(
     if isinstance(result, dict):
         is_error, text = result["isError"], result["content"][0]["text"]
     else:
-        is_error, text = result.isError, result.content[0].text
+        is_error, text = getattr(result, "is_error", getattr(result, "isError", None)), result.content[0].text
     # Executed successfully: isError=False so clients do not retry.
     assert is_error is False
     assert text.startswith("EXECUTED")

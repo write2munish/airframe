@@ -52,11 +52,13 @@ from airframe.governance import (
     HumanApprovalGate,
     StallDetectedError,
     StallDetector,
+    UnclassifiedNumericPolicy,
 )
 from airframe.governance.approval import (
     _is_unrecognised_numeric_name,
     _normalise_amount_argument_names,
     _normalise_amount_arguments,
+    validate_unclassified_numeric,
 )
 from airframe.governance.errors import (
     AuditPolicy,
@@ -208,6 +210,8 @@ def warn_ignored_adapter_kwargs(
     """
     if kwargs.get("audit_policy") is not None:
         validate_audit_policy(kwargs["audit_policy"])
+    if kwargs.get("unclassified_numeric") is not None:
+        validate_unclassified_numeric(kwargs["unclassified_numeric"])
     ignored = []
     for name, value in kwargs.items():
         if value is None:
@@ -459,6 +463,7 @@ class Harness:
         trace: bool | AirframeTracer | None = None,
         audit_policy: AuditPolicy = "fail_closed",
         amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
+        unclassified_numeric: UnclassifiedNumericPolicy | None = None,
     ) -> None:
         # audit_policy (#65): "fail_closed" (default) refuses to
         # execute when the audit trace cannot be written;
@@ -483,10 +488,20 @@ class Harness:
         # cannot. Merging mutates a supplied gate's declarations —
         # one policy object, no second copy to drift.
         declared_amounts = _normalise_amount_arguments(amount_arguments)
-        if declared_amounts:
+        # Strict mode (#84 item 1): validated up front, merged
+        # into the gate like declarations. None keeps the gate's
+        # own setting (default "warn").
+        strict_numeric = (
+            None if unclassified_numeric is None
+            else validate_unclassified_numeric(unclassified_numeric)
+        )
+        if declared_amounts or strict_numeric is not None:
             if approval_gate is None:
                 approval_gate = HumanApprovalGate(
-                    amount_arguments=declared_amounts
+                    amount_arguments=declared_amounts,
+                    unclassified_numeric=(
+                        strict_numeric or "warn"
+                    ),
                 )
             else:
                 for _tool, _names in declared_amounts.items():
@@ -498,6 +513,8 @@ class Harness:
                         approval_gate.amount_arguments.setdefault(
                             _tool, ()
                         )
+            if strict_numeric is not None and approval_gate is not None:
+                approval_gate.unclassified_numeric = strict_numeric
             if isinstance(allowed_tools, list):
                 for _tool in declared_amounts:
                     if _tool not in allowed_tools:
@@ -601,6 +618,19 @@ class Harness:
         """Declared amount arguments per tool (#81), a copy."""
         return dict(self.runner.approval_gate.amount_arguments)
 
+    @property
+    def unclassified_numeric(self) -> UnclassifiedNumericPolicy:
+        """Strict-mode policy for unclassified numeric arguments."""
+        return self.runner.approval_gate.unclassified_numeric
+
+    @unclassified_numeric.setter
+    def unclassified_numeric(
+        self, value: UnclassifiedNumericPolicy
+    ) -> None:
+        self.runner.approval_gate.unclassified_numeric = (
+            validate_unclassified_numeric(value)
+        )
+
     def _warn_undeclared_amount_params(
         self, tool_name: str, func: Callable[..., Any]
     ) -> None:
@@ -618,7 +648,12 @@ class Harness:
         unannotated parameters are unknown, not evidence.
         """
         gate = self.runner.approval_gate
-        if tool_name in gate.amount_arguments:
+        if (
+            tool_name in gate.amount_arguments
+            or gate.unclassified_numeric == "deny"
+        ):
+            # Strict mode treats the field as an amount, so
+            # "cannot see it" would be a false warning (#84).
             return
         if (
             gate.auth_method_amount_threshold is None

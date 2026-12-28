@@ -168,7 +168,7 @@ async def test_mcp_raising_session_still_executed_denial_text() -> None:
     if isinstance(result, dict):
         is_error, text = result["isError"], result["content"][0]["text"]
     else:
-        is_error, text = result.isError, result.content[0].text
+        is_error, text = getattr(result, "is_error", getattr(result, "isError", None)), result.content[0].text
     assert is_error is True
     assert text.startswith("EXECUTED")
     assert "[execution_error]" in text

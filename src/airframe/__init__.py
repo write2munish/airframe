@@ -27,6 +27,7 @@ from airframe.governance import (
     NoSideEffectError,
     StallDetectedError,
     StallDetector,
+    UnclassifiedNumericPolicy,
 )
 from airframe.guards import ExecutableGuard, GuardViolationError, PayloadBounds
 from airframe.harness import GovernanceDecision, GovernanceDenied, Harness
@@ -92,5 +93,6 @@ __all__ = [
     "ToolExecutionResult",
     "ToolRegistry",
     "ToolRunner",
+    "UnclassifiedNumericPolicy",
     "__version__",
 ]

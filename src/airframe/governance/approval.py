@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Literal, cast
 
 from airframe.governance.errors import (
     ApprovalRejectedError,
@@ -23,6 +23,29 @@ from airframe.governance.errors import (
     redact_argument_values,
     validate_str_collection,
 )
+
+#: What happens to a numeric argument whose name amount detection
+#: cannot classify (#84 item 1). ``warn`` (default): warn once when
+#: an amount policy is in play, otherwise ignore it — the #81
+#: behaviour. ``deny`` (strict, opt-in): treat it as an amount, so
+#: delegation ceilings deny and step-up thresholds trigger on it
+#: exactly as if it had been declared; declaring the field (or
+#: ``amount_arguments={tool: []}`` for a tool that moves no money)
+#: classifies it and takes it out of strict mode.
+UnclassifiedNumericPolicy = Literal["warn", "deny"]
+
+
+def validate_unclassified_numeric(
+    value: Any,
+) -> UnclassifiedNumericPolicy:
+    """Reject a bogus ``unclassified_numeric`` everywhere, including
+    beside ``harness=`` where the adapter value would otherwise be
+    warned-and-ignored without ever being checked (#70 shape)."""
+    if value not in ("warn", "deny"):
+        raise ValueError(
+            "unclassified_numeric must be 'warn' or 'deny'"
+        )
+    return cast(UnclassifiedNumericPolicy, value)
 
 
 def _coerce_amount(value: Any) -> float | None:
@@ -81,6 +104,21 @@ def _is_nonfinite_number(value: Any) -> bool:
         return not math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _is_numeric_looking(value: Any) -> bool:
+    """True when a value reads as a number (incl. non-finite forms).
+
+    Numeric strings count (``"500"``, ``"NaN"``): string-encoded
+    amounts must not slip past a ceiling by encoding. Bool, None,
+    containers and ordinary text (``"card"``, ``"tomorrow"``) do
+    not — that distinction is what lets a text field whose name
+    merely contains a weaker money word (``refund_to="card"``)
+    stop reading as an unverifiable amount (#84 item 3).
+    """
+    return _coerce_amount(value) is not None or _is_nonfinite_number(
+        value
+    )
 
 
 def _normalise_auth_methods(
@@ -265,7 +303,8 @@ _SECONDARY_MONEY_TOKENS = frozenset({
     "balance", "balances", "due", "paid", "payable", "receivable",
     "receivables", "owed", "tax", "taxes", "discount", "discounts",
     "revenue", "income", "expense", "expenses", "spend", "spent",
-    "refund", "refunds", "deposit", "deposits",
+    "refund", "refunds", "refunded", "deposit", "deposits",
+    "charged",
 })
 # A name ENDING in one of these is metadata about money (or a
 # document describing it), not money itself: ``price_id`` /
@@ -347,6 +386,16 @@ def _weak_token_binds(tokens: list[str]) -> bool:
                     return True
             elif following in _MONEY_FOLLOWERS:
                 return True
+            elif following == "at" and idx + 2 < len(tokens) and (
+                tokens[idx + 2] in {
+                    "checkout", "payment", "purchase", "sale",
+                    "register", "till",
+                }
+            ):
+                # total_at_checkout is the amount due at the till;
+                # total_at_noon / total_at_home are not money
+                # (#84 item 5).
+                return True
         elif token == "sum":
             if following is None:
                 # payment_sum / lump_sum; bare ``sum`` and
@@ -404,6 +453,28 @@ def _is_amount_key(name: str) -> bool:
     if _weak_token_binds(tokens):
         return True
     return len(tokens) >= 2 and tokens[-1] in _CURRENCY_TOKENS
+
+
+def _is_secondary_only_amount_key(name: str) -> bool:
+    """Amount-like only via a weaker money noun (#84 item 3).
+
+    ``refund_to`` / ``paid_by`` / ``deposit_account`` /
+    ``payment_due`` bind through a secondary token alone, with no
+    strong token, money-shaped weak token or currency suffix.
+    Such a name is as often a text field (who/where) as money, so
+    auto-detection counts it only when the value actually looks
+    numeric; a strong name (``refund_amount="lots"``) still fails
+    closed as unverifiable.
+    """
+    if not _is_amount_key(name):
+        return False
+    tokens = _name_tokens(name)
+    return (
+        any(t in _SECONDARY_MONEY_TOKENS for t in tokens)
+        and not any(t in _AMOUNT_TOKENS for t in tokens)
+        and not _weak_token_binds(tokens)
+        and not (len(tokens) >= 2 and tokens[-1] in _CURRENCY_TOKENS)
+    )
 
 
 def _is_unrecognised_numeric_name(name: str) -> bool:
@@ -649,6 +720,10 @@ def _amount_values(
     amount_argument: str | None,
     scan: _ArgumentScan | None = None,
     declared: Iterable[str] = (),
+    *,
+    unclassified_numeric: UnclassifiedNumericPolicy = "warn",
+    classified_names: Iterable[str] = (),
+    declared_none: bool = False,
 ) -> list[tuple[str, Any]]:
     """(name, value) amount candidates for a call.
 
@@ -664,6 +739,26 @@ def _amount_values(
     does not bind. Auto-detected bools are not amounts
     (``fee_waived=True`` must not read as an unverifiable fee); an
     explicitly named or declared bool still fails closed.
+
+    A field amount-like only via a weaker money noun
+    (``refund_to`` / ``paid_by`` / ``deposit_account``) counts
+    only when its value looks numeric (#84 item 3): those names
+    are as often text (who/where) as money, and
+    ``refund_to="card"`` beside a real amount must not read as an
+    unverifiable amount and deny every ceiling. Explicitly named
+    or declared fields are unaffected — the operator pinned them.
+
+    Strict mode (``unclassified_numeric="deny"``, #84 item 1):
+    a numeric argument name detection cannot classify at all
+    (``premium`` beside a recognised ``fee``) is treated as an
+    amount candidate too, even beside an explicitly pinned
+    field, so ceilings/step-up bind the largest of them instead
+    of the recognised sibling alone. Names already classified —
+    declared, rule-named (``classified_names``), judged benign
+    (``total_pages`` / ``quantity``) — are exempt, and
+    ``declared_none`` (``amount_arguments={tool: []}``, the
+    operator's assertion the tool moves no money) turns strict
+    mode off for that tool. Default ``"warn"`` is unchanged.
     """
     declared_names = tuple(declared)
     named = ([amount_argument] if amount_argument else []) + [
@@ -674,17 +769,35 @@ def _amount_values(
         for name in named
         for v in _find_argument_values(arguments, name, scan)
     ]
-    if amount_argument:
-        return values
     if scan is None:
         scan = _scan_arguments(arguments)
     declared_plain = {n for n in declared_names if "." not in n}
+    if unclassified_numeric == "deny" and not declared_none:
+        exempt = declared_plain | {
+            n for n in classified_names if "." not in n
+        }
+        if amount_argument and "." not in amount_argument:
+            exempt.add(amount_argument)
+        values.extend(
+            (k, v)
+            for k, found in scan.by_name.items()
+            if k not in exempt
+            and _is_unrecognised_numeric_name(k)
+            for v in found
+            if _is_numeric_looking(v)
+        )
+    if amount_argument:
+        return values
     values.extend(
         (k, v)
         for k, found in scan.by_name.items()
         if k not in declared_plain and _is_amount_key(k)
         for v in found
         if not isinstance(v, bool)
+        and (
+            _is_numeric_looking(v)
+            or not _is_secondary_only_amount_key(k)
+        )
     )
     return values
 
@@ -1017,6 +1130,13 @@ class HumanApprovalGate:
     tool has none); declared fields always bind, name detection
     remains the fallback for everything else. ``Harness`` exposes
     the same mapping plus ``@harness.govern(amount_argument="xyz")``.
+
+    Strict mode (#84 item 1): ``unclassified_numeric="deny"``
+    treats a numeric argument name detection cannot classify at
+    all as an amount, so a ``premium`` beside a recognised
+    ``fee`` binds delegation ceilings / step-up thresholds
+    instead of executing under them with only a warning. Default
+    ``"warn"`` keeps the #81 warn-once behaviour.
     """
 
     DEFAULT_SENSITIVE_PATTERNS = [
@@ -1040,6 +1160,7 @@ class HumanApprovalGate:
         auth_method_amount_threshold: float | None = None,
         auth_method_amount_argument: str | None = None,
         amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
+        unclassified_numeric: UnclassifiedNumericPolicy = "warn",
         _clock: Callable[[], float] = time.time,
     ) -> None:
         # Strict configured numbers (#70): bool/str/non-finite raise
@@ -1121,8 +1242,49 @@ class HumanApprovalGate:
         # every other policy collection: a bare string mapping or
         # blank name raises instead of silently never binding.
         self.amount_arguments = _normalise_amount_arguments(amount_arguments)
+        self._unclassified_numeric = validate_unclassified_numeric(
+            unclassified_numeric
+        )
         self._undeclared_amount_warned: set[tuple[str, str]] = set()
         self._clock = _clock
+
+    @property
+    def unclassified_numeric(self) -> UnclassifiedNumericPolicy:
+        """Strict-mode policy for unclassified numeric arguments."""
+        return self._unclassified_numeric
+
+    @unclassified_numeric.setter
+    def unclassified_numeric(
+        self, value: UnclassifiedNumericPolicy
+    ) -> None:
+        # Validated on assignment too: a bogus value must not
+        # silently read as "warn" and reopen the bypass (#84).
+        self._unclassified_numeric = validate_unclassified_numeric(value)
+
+    def _amount_values_for(
+        self,
+        tool_name: str | None,
+        arguments: dict[str, Any],
+        amount_argument: str | None,
+        scan: _ArgumentScan | None = None,
+    ) -> list[tuple[str, Any]]:
+        """Amount candidates with this gate's strict-mode policy."""
+        return _amount_values(
+            arguments,
+            amount_argument,
+            scan,
+            self.declared_amount_arguments(tool_name),
+            unclassified_numeric=self._unclassified_numeric,
+            classified_names={
+                rule.argument for rule in self.rules
+                if rule.tool == tool_name
+            },
+            declared_none=(
+                tool_name is not None
+                and tool_name in self.amount_arguments
+                and not self.amount_arguments[tool_name]
+            ),
+        )
 
     def declared_amount_arguments(
         self, tool_name: str | None
@@ -1166,7 +1328,13 @@ class HumanApprovalGate:
         it. Warning unconditionally would flag every ``quantity`` /
         ``account_id`` in every tool that never moves money.
         """
-        if tool_name is None or tool_name in self.amount_arguments:
+        if (
+            tool_name is None
+            or tool_name in self.amount_arguments
+            or self._unclassified_numeric == "deny"
+        ):
+            # Strict mode sees the field (treats it as an amount),
+            # so "cannot see it" would be a false warning (#84).
             return
         rule_arguments = {
             rule.argument for rule in self.rules
@@ -1175,8 +1343,7 @@ class HumanApprovalGate:
         for name, value in arguments.items():
             if (
                 not isinstance(name, str)
-                or isinstance(value, bool)
-                or not isinstance(value, (numbers.Real, Decimal))
+                or not _is_numeric_looking(value)
                 or not _is_unrecognised_numeric_name(name)
                 or name in rule_arguments
                 or name == self.auth_method_amount_argument
@@ -1229,7 +1396,67 @@ class HumanApprovalGate:
                 rule.matches(name, arguments, scan) for rule in self.rules
             ):
                 return True
+            if self._strict_unclassified_rule_triggered(
+                name, arguments, scan
+            ):
+                return True
             return self._step_up_triggered(arguments, scan, name)
+        return False
+
+    def _strict_unclassified_rule_triggered(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        scan: _ArgumentScan,
+    ) -> bool:
+        """Strict mode beside an amount ApprovalRule (#84 item 1).
+
+        A rule pins one field (``fee gt=100``); an unclassified
+        numeric sibling (``premium=10_000_000``) is treated as an
+        amount against the same threshold, so it cannot execute
+        under the rule the recognised field alone would pass.
+        Below-threshold unclassified numerics do not trigger —
+        strict mode binds them as amounts, it does not ban them.
+        """
+        if self._unclassified_numeric != "deny":
+            return False
+        thresholds = [
+            rule for rule in self.rules
+            if rule.tool == tool_name
+            and (rule.gt is not None or rule.lt is not None)
+        ]
+        if not thresholds:
+            return False
+        if (
+            tool_name in self.amount_arguments
+            and not self.amount_arguments[tool_name]
+        ):
+            return False  # declared: tool moves no money
+        exempt = {
+            n for n in self.declared_amount_arguments(tool_name)
+            if "." not in n
+        } | {
+            rule.argument for rule in self.rules
+            if rule.tool == tool_name and "." not in rule.argument
+        }
+        if self.auth_method_amount_argument:
+            exempt.add(self.auth_method_amount_argument)
+        for name, found in scan.by_name.items():
+            if name in exempt or not _is_unrecognised_numeric_name(name):
+                continue
+            for value in found:
+                if not _is_numeric_looking(value):
+                    continue
+                if _is_nonfinite_number(value):
+                    return True
+                coerced = _coerce_amount(value)
+                if coerced is None:
+                    continue
+                for rule in thresholds:
+                    if rule.gt is not None and abs(coerced) > rule.gt:
+                        return True
+                    if rule.lt is not None and coerced < rule.lt:
+                        return True
         return False
 
     def _step_up_triggered(
@@ -1266,9 +1493,9 @@ class HumanApprovalGate:
         # hide one: trigger, fail closed.
         return scan.truncated or any(
             value is not None
-            for _name, value in _amount_values(
-                arguments, self.auth_method_amount_argument, scan,
-                self.declared_amount_arguments(tool_name),
+            for _name, value in self._amount_values_for(
+                tool_name, arguments,
+                self.auth_method_amount_argument, scan,
             )
         )
 
@@ -1476,9 +1703,8 @@ class HumanApprovalGate:
         # A non-finite amount compares False against every ceiling and
         # threshold, so it can never be verified — deny it outright,
         # delegation or not.
-        for name, value in _amount_values(
-            arguments, None, scan,
-            self.declared_amount_arguments(tool_name),
+        for name, value in self._amount_values_for(
+            tool_name, arguments, None, scan
         ):
             if self._is_nonfinite_amount(value):
                 deny(
@@ -1603,6 +1829,7 @@ class HumanApprovalGate:
         if scan.truncated and not (
             amount_argument and named
             and all("." in name for name in named)
+            and self._unclassified_numeric != "deny"
         ):
             # An uninspectable part of the payload could hold a
             # larger amount: unverifiable, fail closed. (Exact
@@ -1610,8 +1837,8 @@ class HumanApprovalGate:
             # explicit name, are verified by construction.)
             return None
         amounts: list[float] = []
-        for name, raw in _amount_values(
-            arguments, amount_argument, scan, declared
+        for name, raw in self._amount_values_for(
+            tool_name, arguments, amount_argument, scan
         ):
             amount = _coerce_amount(raw)
             if amount is None:

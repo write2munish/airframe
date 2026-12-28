@@ -66,7 +66,7 @@ async def test_invented_names_do_not_refetch_listing() -> None:
     assert session.page_requests == 100
 
 
-async def test_new_tool_not_stale_denied_past_cooldown() -> None:
+async def test_new_tool_negative_cached_until_ttl_or_invalidate() -> None:
     clock = [1000.0]
 
     class Simple:
@@ -88,12 +88,17 @@ async def test_new_tool_not_stale_denied_past_cooldown() -> None:
     assert "DENIED" in _text(await governed.call_tool("invented", {}))
     assert simple.fetches == 1
     simple.tools.append("new_tool")
-    # Within the miss-refresh cooldown the cached list denies...
+    # #84 item 2: the miss negative-caches the name for the TTL
+    # (miss refreshes are rate-limited), so a just-added tool
+    # that was previously missed denies until the entry expires
+    # or invalidate_list_tools_cache() is called on
+    # tools/list_changed.
     assert "DENIED" in _text(await governed.call_tool("new_tool", {}))
     assert simple.fetches == 1
-    # ...but only for the cooldown, not the 30s TTL: the miss
-    # then triggers one refresh and the new tool runs.
     clock[0] += 1.1
+    assert "DENIED" in _text(await governed.call_tool("new_tool", {}))
+    assert simple.fetches == 1
+    clock[0] += 30.0
     assert await governed.call_tool("new_tool", {}) == {
         "name": "new_tool"}
     assert simple.fetches == 2
@@ -145,12 +150,12 @@ async def test_cache_ttl_expiry_refetches() -> None:
         simple, allowed_tools=ALLOW_ALL_TOOLS, trace=False,
         list_tools_cache_ttl_seconds=10.0, _clock=lambda: clock[0])
     assert "DENIED" in _text(await governed.call_tool("invented", {}))
-    clock[0] += 5  # inside TTL, past miss cooldown: one refresh
+    clock[0] += 5  # inside TTL + miss-refresh rate limit: cached
     assert "DENIED" in _text(await governed.call_tool("invented2", {}))
-    assert simple.fetches == 2
-    clock[0] += 11  # past TTL from the refresh: refetch
+    assert simple.fetches == 1
+    clock[0] += 11  # past TTL: refetch
     assert "DENIED" in _text(await governed.call_tool("invented3", {}))
-    assert simple.fetches == 3
+    assert simple.fetches == 2
 
 
 async def test_list_tools_failure_cached_briefly_then_retried() -> None:

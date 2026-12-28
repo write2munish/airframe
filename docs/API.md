@@ -152,6 +152,22 @@ declaration at registration, a delegation ceiling at validation —
 a numeric parameter that is neither declared nor recognised warns
 once, naming the declaration to add; tools with a declaration
 entry, and harnesses with no amount policy, stay silent.
+Strict mode (`unclassified_numeric="deny"` on `Harness`,
+`HumanApprovalGate`, or any adapter; default `"warn"`) treats
+such an unclassified numeric argument as an amount instead:
+delegation ceilings deny and step-up / amount-rule thresholds
+trigger on the largest of it and any recognised sibling, even
+beside a pinned `Delegation(amount_argument=...)`. Declaring
+the field classifies it, `amount_arguments={"tool": []}`
+asserts the tool moves no money and turns strict mode off for
+that tool, and judged-benign names (`total_pages`, `quantity`)
+never bind. Below-threshold unclassified numerics pass — strict
+mode binds them as amounts, it does not ban them. A field
+amount-like only via a weaker money noun (`refund_to`,
+`paid_by`, `deposit_account`) counts only when its value looks
+numeric, so `refund_to="card"` beside a real amount is not an
+unverifiable amount; explicitly named/declared fields and
+strong names (`refund_amount="lots"`) still fail closed.
 Minor units compare raw, auto-detected or explicitly named -
 set thresholds/ceilings in the units the tool actually sends
 (`ApprovalRule(..., "amount_cents", gt=500_000)` for 5,000.00).
@@ -450,7 +466,7 @@ airframe report   # denials by kind/tool/reason (--json for CI)
 
 ## OpenAI Agents SDK
 
-`airframe.integrations.openai_agents.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., trace=..., audit_policy=..., amount_arguments=...)`
+`airframe.integrations.openai_agents.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., trace=..., audit_policy=..., amount_arguments=..., unclassified_numeric=...)`
 (extra: `airframe-harness[openai-agents]`) returns governed copies of
 function tools for an `Agent`. Denied calls never execute; the agent
 receives a `DENIED by Airframe governance: ...` result. See
@@ -458,7 +474,7 @@ receives a `DENIED by Airframe governance: ...` result. See
 
 ## CrewAI
 
-`airframe.integrations.crewai.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., trace=..., audit_policy=..., amount_arguments=...)`
+`airframe.integrations.crewai.govern_tools(tools, allowed_tools=[...], approval_gate=..., approval_callback=..., budget=..., estimated_cost_usd=..., trace=..., audit_policy=..., amount_arguments=..., unclassified_numeric=...)`
 (extra: `airframe-harness[crewai]`) returns governed copies of CrewAI
 tools. Denied calls never execute; the agent receives a
 `DENIED by Airframe governance: ...` result. See
@@ -497,12 +513,16 @@ real tool. Explicit allowlists are operator-sized and uncapped
 overlong, control characters) deny without registering. The
 `list_tools` result is cached for
 `list_tools_cache_ttl_seconds=30` (0 disables), so invented
-names cannot refetch a paginated listing per call; a name
-missing from the cached list triggers one refresh after a
-1-second miss cooldown, so a newly added real tool is denied
-for at most that cooldown, and
+names cannot refetch a paginated listing per call. Names the
+server does not offer are negative-cached for the TTL and
+miss-triggered refreshes are rate-limited per session, so
+invented names arriving every couple of seconds deny from
+cache instead of refetching a 100-page listing each time. A
+newly added real tool that was previously missed is denied
+until its negative entry expires;
 `session.invalidate_list_tools_cache()` (call it on a
-tools/list_changed notification) refreshes immediately.
+tools/list_changed notification) clears the listing, the
+negative cache and the rate limit, and refreshes immediately.
 `list_tools` failures are cached only briefly and fall back to
 LRU registration, so real tools are not denied.
 

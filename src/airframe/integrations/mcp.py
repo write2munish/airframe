@@ -33,6 +33,7 @@ from airframe.governance import (
     BudgetTracker,
     HumanApprovalGate,
     StallDetectedError,
+    UnclassifiedNumericPolicy,
 )
 from airframe.governance.errors import (
     DenialReason,
@@ -71,16 +72,23 @@ _MAX_LIST_PAGES = 100
 #: How long a ``list_tools`` result is trusted under ALLOW_ALL
 #: (#70 item 80). Without a cache, every invented name refetched
 #: the full listing — 20 invented names against a 100-page server
-#: meant 2,000 page requests. A name the cached list does not
-#: offer still triggers one refresh once the miss-refresh
-#: cooldown below has elapsed, so a newly added real tool is
-#: denied for at most that cooldown, never the whole TTL; call
+#: meant 2,000 page requests. Names the server does not offer
+#: are negative-cached for the TTL and miss-triggered refreshes
+#: are rate-limited per session (#84 item 2): at normal agent
+#: pacing (a name every couple of seconds) the old 1s cooldown
+#: still refetched the full listing on every call. A newly added
+#: real tool that was previously missed is denied until the
+#: negative entry expires; call
 #: ``GovernedMCPSession.invalidate_list_tools_cache()`` on a
 #: tools/list_changed notification to refresh immediately.
 #: ``list_tools_cache_ttl_seconds=0`` disables caching.
 DEFAULT_LIST_TOOLS_CACHE_TTL_SECONDS = 30.0
-_LIST_TOOLS_MISS_REFRESH_SECONDS = 1.0
+_LIST_TOOLS_MISS_REFRESH_SECONDS = 10.0
 _LIST_TOOLS_FAILURE_CACHE_SECONDS = 1.0
+# Bound on negative-cached invented names (LRU-evicted): the
+# negative cache must not become the unbounded registry it
+# replaced.
+_MAX_NEGATIVE_TOOL_NAMES = 4096
 
 logger = logging.getLogger("airframe")
 
@@ -148,6 +156,9 @@ class GovernedMCPSession:
             tuple[float, frozenset[str] | None] | None
         ) = None
         self._list_tools_fetched_at: float | None = None
+        # name -> negative-cache expiry (#84 item 2)
+        self._negative_tool_names: OrderedDict[str, float] = OrderedDict()
+        self._last_miss_refresh_at: float | None = None
         self._list_tools_lock: asyncio.Lock | None = None
         self._list_tools_generation = 0
         # ALLOW_ALL_TOOLS: register names the server is asked for
@@ -180,6 +191,9 @@ class GovernedMCPSession:
         state = dict(self.__dict__)
         if isinstance(state.get("_allowed"), set):
             state["_allowed"] = set(state["_allowed"])
+        if isinstance(state.get("_negative_tool_names"), OrderedDict):
+            state["_negative_tool_names"] = OrderedDict(
+                state["_negative_tool_names"])
         # A lock belongs to one event-loop user; the clone gets
         # its own (created lazily) but shares the cached listing.
         if state:
@@ -204,6 +218,9 @@ class GovernedMCPSession:
         state = dict(self.__dict__)
         if isinstance(state.get("_allowed"), set):
             state["_allowed"] = set(state["_allowed"])
+        if isinstance(state.get("_negative_tool_names"), OrderedDict):
+            state["_negative_tool_names"] = OrderedDict(
+                state["_negative_tool_names"])
         state.pop("_list_tools_lock", None)  # not picklable
         return state
 
@@ -219,6 +236,9 @@ class GovernedMCPSession:
         self.__dict__.setdefault("_list_tools_cache", None)
         self.__dict__.setdefault("_list_tools_fetched_at", None)
         self.__dict__.setdefault("_list_tools_generation", 0)
+        self.__dict__.setdefault(
+            "_negative_tool_names", OrderedDict())
+        self.__dict__.setdefault("_last_miss_refresh_at", None)
         self.__dict__["_list_tools_lock"] = None
 
     def invalidate_list_tools_cache(self) -> None:
@@ -231,6 +251,13 @@ class GovernedMCPSession:
         """
         self._list_tools_cache = None
         self._list_tools_fetched_at = None
+        # Negative entries and the miss-refresh rate limit go
+        # too: list_changed means a previously missed name may
+        # now be real (#84 item 2).
+        negative = getattr(self, "_negative_tool_names", None)
+        if isinstance(negative, OrderedDict):
+            negative.clear()
+        self._last_miss_refresh_at = None
         # A fetch already in flight must not repopulate the
         # cache with a pre-change listing when it lands.
         self._list_tools_generation = (
@@ -242,9 +269,15 @@ class GovernedMCPSession:
         try:
             from mcp.types import CallToolResult, TextContent
 
-            # is_error/isError kwarg name varies by SDK version.
+            # is_error/isError field name varies by SDK version:
+            # newer SDKs renamed the attribute to is_error, and
+            # model_validate may not accept the other spelling
+            # as an alias, silently dropping the flag. Use
+            # whichever field this SDK actually declares.
+            fields = getattr(CallToolResult, "model_fields", {})
+            error_key = "is_error" if "is_error" in fields else "isError"
             return CallToolResult.model_validate(
-                {"isError": is_error,
+                {error_key: is_error,
                  "content": [TextContent(type="text", text=text)]}
             )
         except ImportError:
@@ -290,6 +323,20 @@ class GovernedMCPSession:
             del registered[victim]
             self._harness.registry.unregister(victim)
 
+    def _negative_cache(self) -> OrderedDict[str, float]:
+        negative = getattr(self, "_negative_tool_names", None)
+        if not isinstance(negative, OrderedDict):
+            negative = OrderedDict()
+            self._negative_tool_names = negative
+        return negative
+
+    def _remember_negative(self, name: str, expires_at: float) -> None:
+        negative = self._negative_cache()
+        negative[name] = expires_at
+        negative.move_to_end(name)
+        while len(negative) > _MAX_NEGATIVE_TOOL_NAMES:
+            negative.popitem(last=False)
+
     async def _server_tool_names(
         self, requested: str | None = None
     ) -> frozenset[str] | None:
@@ -297,14 +344,18 @@ class GovernedMCPSession:
 
         Cached for ``list_tools_cache_ttl_seconds`` (#70 item 80):
         invented-name floods must not refetch a paginated listing
-        per name. A requested name missing from the cached list
-        triggers one refresh once the miss-refresh cooldown since
-        the last fetch has elapsed, so a newly added real tool is
-        stale-denied for at most that cooldown (or until
-        ``invalidate_list_tools_cache()``), never the whole TTL.
-        Failures are cached only briefly, then retried; while a
-        failure is cached the caller falls back to LRU
-        registration, so real tools are not denied.
+        per name. A name the server does not offer is
+        negative-cached for the TTL, and miss-triggered refreshes
+        are rate-limited per session (#84 item 2) — invented
+        names arriving every couple of seconds deny from cache
+        instead of refetching a 100-page listing each time. A
+        newly added real tool that was previously missed is
+        denied until its negative entry expires or
+        ``invalidate_list_tools_cache()`` is called (the
+        tools/list_changed path). Failures are cached only
+        briefly, then retried; while a failure is cached the
+        caller falls back to LRU registration, so real tools are
+        not denied, and failures never negative-cache a name.
         """
         ttl = self._list_tools_cache_ttl
         if ttl <= 0:
@@ -318,18 +369,37 @@ class GovernedMCPSession:
         # waits for the first listing, then reads the cache.
         async with lock:
             now = clock()
+            negative = self._negative_cache()
+            if requested is not None:
+                expiry = negative.get(requested)
+                if expiry is not None:
+                    if now < expiry:
+                        negative.move_to_end(requested)
+                        # Authoritative miss for this name: the
+                        # caller denies without a refetch.
+                        return frozenset()
+                    del negative[requested]
             cache = self._list_tools_cache
+            miss_refresh = False
             if cache is not None and now < cache[0]:
                 offered = cache[1]
                 if offered is None:
                     return None  # recent failure: LRU fallback
                 if requested is None or requested in offered:
                     return offered
+                # Miss against a valid listing. Refresh at most
+                # once per rate-limit window per session; other
+                # misses deny from cache and negative-cache.
+                window = min(_LIST_TOOLS_MISS_REFRESH_SECONDS, ttl)
+                last = getattr(self, "_last_miss_refresh_at", None)
                 fetched_at = self._list_tools_fetched_at
-                cooldown = min(_LIST_TOOLS_MISS_REFRESH_SECONDS, ttl)
-                if fetched_at is not None and now - fetched_at < cooldown:
-                    return offered  # deny from cache, no refetch
-                # Possible newly added tool: refresh once.
+                baseline = max(
+                    t for t in (last, fetched_at) if t is not None
+                ) if (last is not None or fetched_at is not None) else None
+                if baseline is not None and now - baseline < window:
+                    self._remember_negative(requested, now + ttl)
+                    return offered
+                miss_refresh = True
             generation = self._list_tools_generation
             offered = await self._fetch_server_tool_names()
             fetched_at = clock()
@@ -350,6 +420,21 @@ class GovernedMCPSession:
                     self._list_tools_cache = None
             else:
                 self._list_tools_cache = (fetched_at + ttl, offered)
+                # Names now offered are no longer negative.
+                for name in list(negative):
+                    if name in offered:
+                        del negative[name]
+                if requested is not None and requested not in offered:
+                    self._remember_negative(
+                        requested, fetched_at + ttl)
+                    # A fetch that ends in a miss starts the
+                    # rate-limit window, whether it was the
+                    # first fetch or a miss-triggered refresh:
+                    # the next invented name seconds later must
+                    # not refetch the whole listing.
+                    self._last_miss_refresh_at = fetched_at
+                elif miss_refresh:
+                    self._last_miss_refresh_at = fetched_at
             return offered
 
     async def _fetch_server_tool_names(self) -> frozenset[str] | None:
@@ -531,6 +616,7 @@ def govern_mcp_session(
     trace: bool | AirframeTracer | None = None,
     audit_policy: AuditPolicy | None = None,
     amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
+    unclassified_numeric: UnclassifiedNumericPolicy | None = None,
     max_registered_tools: int = DEFAULT_MAX_REGISTERED_TOOLS,
     list_tools_cache_ttl_seconds: float = (
         DEFAULT_LIST_TOOLS_CACHE_TTL_SECONDS
@@ -553,6 +639,7 @@ def govern_mcp_session(
                 else "fail_closed"
             ),
             amount_arguments=amount_arguments,
+            unclassified_numeric=unclassified_numeric,
         )
     else:
         warn_ignored_adapter_kwargs(
@@ -562,6 +649,7 @@ def govern_mcp_session(
             approval_gate=approval_gate, tracer=tracer, trace=trace,
             audit_policy=audit_policy,
             amount_arguments=amount_arguments,
+            unclassified_numeric=unclassified_numeric,
         )
     return GovernedMCPSession(
         session, harness,

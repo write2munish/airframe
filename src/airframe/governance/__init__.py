@@ -5,6 +5,7 @@ from airframe.governance.approval import (
     ApprovalRule,
     Delegation,
     HumanApprovalGate,
+    UnclassifiedNumericPolicy,
 )
 from airframe.governance.budget import (
     Budget,
@@ -44,6 +45,7 @@ __all__ = [
     "GovernanceError",
     "NoSideEffectError",
     "HumanApprovalGate",
+    "UnclassifiedNumericPolicy",
     "StallDetectedError",
     "StallDetector",
 ]

@@ -164,9 +164,12 @@ that tool, and judged-benign names (`total_pages`, `quantity`)
 never bind. Below-threshold unclassified numerics pass — strict
 mode binds them as amounts, it does not ban them. A field
 amount-like only via a weaker money noun (`refund_to`,
-`paid_by`, `deposit_account`) counts only when its value looks
-numeric, so `refund_to="card"` beside a real amount is not an
-unverifiable amount; explicitly named/declared fields and
+`paid_by`, `deposit_account`, `balance_due`) counts only when
+its value may be an amount — numeric, or digit-bearing text
+such as `"1,000,000"` / `"10 lakh"`, which stays unverifiable
+and fails closed — so digit-free `refund_to="card"` beside a
+real amount is not an unverifiable amount; explicitly
+named/declared fields and
 strong names (`refund_amount="lots"`) still fail closed.
 Minor units compare raw, auto-detected or explicitly named -
 set thresholds/ceilings in the units the tool actually sends

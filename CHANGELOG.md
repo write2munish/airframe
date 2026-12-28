@@ -18,6 +18,20 @@ All notable changes to Airframe are documented here. The format follows
   the tool moves no money and turns strict mode off for that tool.
 
 ### Fixed
+- Formatted money strings in weaker money-word fields
+  (`balance_due="1,000,000"`, `"$10,000,000"`, `"10 lakh"`)
+  executed under delegation ceilings and step-up thresholds:
+  the #84 item 3 text-field fix counted such fields only when
+  the value parsed as a number, dropping formatted amounts
+  whole (released 0.5.0 denied the same calls; no PyPI version
+  affected). Digit-bearing unparseable values are unverifiable
+  and fail closed again, including unicode digits; digit-free
+  text (`refund_to="card"`) still passes (#86).
+- `PresidioPIISensor` with a missing spaCy model surfaced
+  Presidio's raw model-download network error instead of the
+  install hint. Construction now preflight-checks the model
+  (never starting a download) and raises `ImportError` naming
+  `pip install en_core_web_sm` / `airframe-harness[pii]` (#85).
 - MCP `list_tools` miss handling (#84 item 2): names the server
   does not offer are negative-cached for
   `list_tools_cache_ttl_seconds` and miss-triggered refreshes are
@@ -28,7 +42,8 @@ All notable changes to Airframe are documented here. The format follows
 - Text fields whose names contain weaker money words
   (`refund_to="card"`, `paid_by`, `deposit_account`) no longer
   read as unverifiable amounts and deny delegation ceilings;
-  they count only when the value looks numeric (#84 item 3).
+  they count only when the value may be an amount — numeric or
+  digit-bearing (#84 item 3, #86).
   Strong names and explicitly declared fields still fail closed.
 - `airframe info` no longer drops `[pii]` / `[langgraph]` as
   rich markup, and lists all four adapters (LangGraph, MCP,

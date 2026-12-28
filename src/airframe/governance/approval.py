@@ -2184,8 +2184,13 @@ class HumanApprovalGate:
                 f": {redact_argument_values(decision.reason, arguments)}"
                 if decision.reason else ""
             )
+            context = (
+                " (over-ceiling budget exception)"
+                if request.over_ceiling_exception
+                else ""
+            )
             raise ApprovalRejectedError(
-                "Operation rejected by human operator: "
+                f"Operation rejected by human operator{context}: "
                 f"'{tool_name or request.tool}'{detail}",
                 decision=decision,
                 reason_code=DenialReason.APPROVAL_REJECTED,

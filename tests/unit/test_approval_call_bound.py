@@ -736,9 +736,11 @@ def test_item92_over_ceiling_approval_request_is_clearly_labeled() -> None:
         executed.append(item)
         return item
 
-    with pytest.raises(GovernanceDenied):
+    with pytest.raises(GovernanceDenied) as exc_info:
         expensive_call("widget")
 
+    assert exc_info.value.kind is DenialReason.APPROVAL_REJECTED
+    assert "budget" in str(exc_info.value).lower()
     assert executed == []
     assert len(captured) == 1
     req = captured[0]

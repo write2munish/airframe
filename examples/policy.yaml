@@ -1,0 +1,24 @@
+# Example Airframe policy reproducing the flagship demo (1 allow, 3 denials).
+# Validate with: airframe check examples/policy.yaml
+version: "2026-12-28"
+
+allowed_tools:
+  - get_balance
+  - delete_customer_record
+
+audit_policy: fail_closed
+trace: true
+estimated_cost_usd: 0.05
+
+budget:
+  max_cost_usd: 1.00
+  reservation_ttl_seconds: 300
+
+approval:
+  require_identity: false
+  # To allow small refunds while pausing large ones, add refund_payment to
+  # allowed_tools above and uncomment:
+  # rules:
+  #   - tool: refund_payment
+  #     argument: amount_inr
+  #     gt: 5000

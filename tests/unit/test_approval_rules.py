@@ -1891,3 +1891,102 @@ async def test_invalidate_during_fetch_does_not_repopulate() -> None:
     assert await governed.call_tool("new_tool", {}) == {
         "name": "new_tool"}
     assert slow.fetches == 2
+
+
+# ---------------------------------------------------------------------------
+# Issue #103: Strict-mode whole-name exemption and formatted amount values
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expect_denied"),
+    [
+        # Benign exact whole-name matches execute (allowed).
+        ({"premium": 50, "total_pages": 5_000}, False),
+        ({"premium": 50, "quantity": 5_000}, False),
+        ({"premium": 50, "account_id": 5_000}, False),
+        ({"premium": 50, "max_value": 5_000}, False),
+        ({"premium": 50, "price_id": 5_000}, False),
+        ({"premium": 50, "minor_version": 5_000}, False),
+        # Multi-token names must NOT inherit an exemption from max/min/total/default/old.
+        ({"max_premium": 5_000}, True),
+        ({"min_premium": 5_000}, True),
+        ({"total_premium": 5_000}, True),
+        ({"default_stipend": 5_000}, True),
+        ({"old_bounty": 5_000}, True),
+        # Formatted/padded/cased/separator/Unicode variants of exempt 'premium' fail closed.
+        ({"premium ": 5_000}, True),
+        ({" premium": 5_000}, True),
+        ({"PREMIUM": 5_000}, True),
+        ({"pre_mium": 5_000}, True),
+        ({"pre-mium": 5_000}, True),
+        ({"ｐｒｅｍｉｕｍ": 5_000}, True),
+        ({"pre\u200bmium": 5_000}, True),
+        # Formatted / spelled-out amounts on unclassified fields fail closed in strict mode.
+        ({"max_premium": "1,000,000"}, True),
+        ({"max_premium": "$10,000"}, True),
+        ({"max_premium": "fifty thousand"}, True),
+        ({"extra_fee": "1,000,000"}, True),
+    ],
+)
+def test_issue103_strict_mode_whole_name_exemption_and_formatted_values(
+    extra_args: dict[str, Any],
+    expect_denied: bool,
+) -> None:
+    executed: list[dict[str, Any]] = []
+    gate = HumanApprovalGate(
+        rules=[ApprovalRule("buy_policy", "fee", gt=100)],
+        amount_arguments={"buy_policy": "premium"},
+        unclassified_numeric="deny",
+    )
+    harness = Harness(
+        allowed_tools=["buy_policy"],
+        approval_gate=gate,
+        approval_callback=lambda _req: False,
+        trace=False,
+    )
+
+    @harness.govern
+    def buy_policy(fee: float, **kwargs: Any) -> dict[str, Any]:
+        executed.append({"fee": fee, **kwargs})
+        return {"ok": True}
+
+    if expect_denied:
+        with pytest.raises(GovernanceDenied):
+            buy_policy(fee=5, **extra_args)
+        assert executed == []
+    else:
+        assert buy_policy(fee=5, **extra_args) == {"ok": True}
+        assert len(executed) == 1
+
+
+# ---------------------------------------------------------------------------
+# Issue #107 items 1 & 7: Padded/invisible tool names and scan blind spots
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [" refund_payment ", "refund\u200b_payment", "ｒｅｆｕｎｄ_payment"],
+)
+def test_issue107_padded_and_invisible_tool_names_still_match_rules(
+    tool_name: str,
+) -> None:
+    gate = HumanApprovalGate(
+        rules=[ApprovalRule("refund_payment", "amount_inr", gt=5000)],
+        unclassified_numeric="deny",
+    )
+    assert gate.requires_approval(tool_name, {"amount_inr": 9999}) is True
+
+
+def test_issue107_scanner_inspects_bytes_keys_and_deque() -> None:
+    from collections import deque
+
+    gate = HumanApprovalGate(
+        rules=[ApprovalRule("charge", "amount", gt=100)],
+    )
+    assert gate.requires_approval("charge", {b"amount": 99999}) is True
+    assert (
+        gate.requires_approval("charge", {"items": deque([{"amount": 99999}])})
+        is True
+    )

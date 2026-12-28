@@ -3028,3 +3028,86 @@ def test_mcp_session_copy_shares_session_copies_allowed():
     restored.__setstate__(governed.__getstate__())
     assert restored._allowed == {"pay"}
     assert restored.ping() == "pong"
+
+
+# ---------------------------------------------------------------------------
+# Issue #106: Protected-parameter positional shift prevention
+# ---------------------------------------------------------------------------
+
+
+class _Issue106InjectedClient:
+    pass
+
+
+def test_issue106_protected_param_positional_shift_blocked() -> None:
+    executed: list[tuple[Any, float]] = []
+    harness = Harness(
+        allowed_tools=["pay", "pay_opt", "pay_var", "pay_posonly"],
+        approval_gate=HumanApprovalGate(
+            rules=[ApprovalRule("pay", "amount", gt=100)],
+        ),
+        approval_callback=lambda _req: False,
+        trace=False,
+    )
+
+    @harness.govern
+    def pay(
+        client: _Issue106InjectedClient | None = None,
+        amount: float = 0.0,
+    ) -> dict[str, Any]:
+        executed.append((client, amount))
+        return {"client": client, "amount": amount}
+
+    # Keyword call binds by name — client stays None, amount stays 50.
+    assert pay(amount=50) == {"client": None, "amount": 50}
+    assert executed == [(None, 50)]
+
+    # Direct invoke() with protected param omitted must NOT shift amount into client.
+    reg_pay = harness.registry.get("pay")
+    assert asyncio.run(reg_pay.invoke({"amount": 75})) == {"client": None, "amount": 75}
+    assert executed == [(None, 50), (None, 75)]
+
+    # Positional argument landing on protected client is denied before execution.
+    with pytest.raises(GovernanceDenied):
+        pay(99999)  # type: ignore[arg-type]
+    assert len(executed) == 2
+
+    # Duplicate binding (positional + keyword) is denied before execution.
+    with pytest.raises(GovernanceDenied):
+        pay(None, 10, amount=99999)  # type: ignore[misc]
+    assert len(executed) == 2
+
+    # Padded / invisible-char spoof of protected param is rejected by coerce_arguments.
+    with pytest.raises(ValueError, match="injected dependencies"):
+        reg_pay.coerce_arguments({"amount": 10, " client ": "evil"})
+    with pytest.raises(ValueError, match="injected dependencies"):
+        reg_pay.coerce_arguments({"amount": 10, "cli\u200bent": "evil"})
+
+    # Optional default before amount must NOT shift in invoke().
+    @harness.govern
+    def pay_opt(memo: str = "", amount: float = 0.0) -> tuple[str, float]:
+        return (memo, amount)
+
+    reg_opt = harness.registry.get("pay_opt")
+    assert asyncio.run(reg_opt.invoke({"amount": 42})) == ("", 42)
+
+    # Non-empty *args when a preceding parameter is omitted must fail closed.
+    @harness.govern
+    def pay_var(
+        client: _Issue106InjectedClient | None = None,
+        *args: Any,
+    ) -> tuple[Any, ...]:
+        return (client, *args)
+
+    reg_var = harness.registry.get("pay_var")
+    with pytest.raises(ValueError, match="shift positional binding"):
+        asyncio.run(reg_var.invoke({"args": ("sneaky",)}))
+
+    # Positional-only gap before a later positional-only param must fail closed.
+    @harness.govern
+    def pay_posonly(memo: str = "", amount: float = 0.0, /) -> tuple[str, float]:
+        return (memo, amount)
+
+    reg_posonly = harness.registry.get("pay_posonly")
+    with pytest.raises(ValueError, match="shift positional binding"):
+        asyncio.run(reg_posonly.invoke({"amount": 99}))

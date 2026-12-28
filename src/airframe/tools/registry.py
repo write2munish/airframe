@@ -12,6 +12,7 @@ import logging
 import sys
 import threading
 import typing
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -149,8 +150,18 @@ class RegisteredTool:
                 f"arguments for tool {self.spec.name!r} must be a dict, "
                 f"got {type(arguments).__name__}"
             )
-        protected = sorted(set(arguments) & self.protected_params)
-        if protected:
+        protected_found: list[str] = []
+        for raw_key in arguments:
+            if not isinstance(raw_key, str):
+                continue
+            canon_key = "".join(
+                ch for ch in unicodedata.normalize("NFKC", raw_key)
+                if unicodedata.category(ch) != "Cf"
+            ).strip()
+            if raw_key in self.protected_params or canon_key in self.protected_params:
+                protected_found.append(raw_key)
+        if protected_found:
+            protected = sorted(set(protected_found))
             raise ValueError(
                 f"argument(s) {protected} for tool {self.spec.name!r} "
                 "are injected dependencies and cannot be supplied by "
@@ -172,25 +183,69 @@ class RegisteredTool:
         return call_kwargs
 
     async def invoke(self, call_kwargs: dict[str, Any]) -> Any:
-        """Call the tool, reconstructing *args/**kwargs, awaiting
-        awaitables. A sync callable returning a coroutine (or an
-        async ``__call__`` object) must actually run — reporting
-        ALLOW success for an un-awaited coroutine is a silent
-        no-op the agent believes happened."""
+        """Call the tool, binding parameters by name to prevent positional shift (#106).
+
+        Leaves ``POSITIONAL_OR_KEYWORD`` parameters as keywords whenever no
+        non-empty ``*args`` is supplied, so skipping a protected injected
+        dependency or optional parameter can never shift ``amount`` into a
+        different slot. Fails closed if a parameter is omitted before a later
+        positional-only argument or non-empty ``*args``.
+        """
         kwargs = dict(call_kwargs)
         positional: list[Any] = []
         try:
-            params: Any = inspect.signature(self.fn).parameters.values()
+            params: list[inspect.Parameter] = list(
+                inspect.signature(self.fn).parameters.values()
+            )
         except (TypeError, ValueError):
-            params = ()
-        for param in params:
-            if param.kind is inspect.Parameter.VAR_POSITIONAL:
-                positional.extend(kwargs.pop(param.name, ()) or ())
-            elif param.kind in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            ) and param.name in kwargs:
-                positional.append(kwargs.pop(param.name))
+            params = []
+
+        var_pos_param = next(
+            (p for p in params if p.kind is inspect.Parameter.VAR_POSITIONAL),
+            None,
+        )
+        var_pos_values: tuple[Any, ...] = ()
+        if var_pos_param is not None:
+            raw_var = kwargs.pop(var_pos_param.name, ()) or ()
+            var_pos_values = tuple(raw_var)
+
+        if var_pos_param is not None and var_pos_values:
+            # Passing non-empty *args requires every preceding positional slot
+            # to be filled in exact signature order; never skip a missing
+            # (e.g. protected) parameter and shift subsequent values into it.
+            for param in params:
+                if param.kind is inspect.Parameter.VAR_POSITIONAL:
+                    positional.extend(var_pos_values)
+                    break
+                if param.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                ):
+                    if param.name not in kwargs:
+                        raise ValueError(
+                            f"cannot unpack *{var_pos_param.name} for tool "
+                            f"{self.spec.name!r} because preceding parameter "
+                            f"{param.name!r} is omitted (would shift positional binding)"
+                        )
+                    positional.append(kwargs.pop(param.name))
+        else:
+            missing_pos_only: str | None = None
+            for param in params:
+                if param.kind is inspect.Parameter.POSITIONAL_ONLY:
+                    if param.name in kwargs:
+                        if missing_pos_only is not None:
+                            raise ValueError(
+                                f"cannot pass positional-only parameter "
+                                f"{param.name!r} for tool {self.spec.name!r} "
+                                f"because preceding parameter {missing_pos_only!r} "
+                                "is omitted (would shift positional binding)"
+                            )
+                        positional.append(kwargs.pop(param.name))
+                    else:
+                        missing_pos_only = param.name
+                # Leave POSITIONAL_OR_KEYWORD in kwargs so Python binds strictly
+                # by name — omitting a protected/default param can never shift it.
+
         if is_async_callable(self.fn):
             output = self.fn(*positional, **kwargs)
         else:

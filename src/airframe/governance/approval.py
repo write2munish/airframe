@@ -11,6 +11,7 @@ import time
 import unicodedata
 import warnings
 from asyncio import CancelledError
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
@@ -846,30 +847,60 @@ def _is_secondary_only_amount_key(name: str) -> bool:
     )
 
 
+def _is_known_benign_numeric_name(tokens: list[str]) -> bool:
+    """Whole-name check for non-amount numeric names (#103).
+
+    Unlike token-contains matching (which let ``max_premium`` or
+    ``total_premium`` inherit an exemption from ``max`` / ``total``),
+    every token in the canonical name must fit an explicit benign shape.
+    """
+    if len(tokens) == 1:
+        return tokens[0] in (
+            _NON_AMOUNT_TOKENS
+            | _NON_AMOUNT_SUFFIX_TOKENS
+            | _COUNT_TOTAL_PREFIXES
+            | _VALUE_CONFIG_PREFIXES
+            | {"sum", "align", "item", "items", "square", "squares"}
+        )
+    if tokens[-1] in _NON_AMOUNT_TOKENS:
+        return True
+    if (
+        tokens[-1] in _NON_AMOUNT_SUFFIX_TOKENS
+        and "per" not in tokens
+        and "minor" not in tokens
+    ):
+        return True
+    count_nouns = _COUNT_TOTAL_PREFIXES | {"item", "items", "square", "squares"}
+    if tokens[0] == "total" and all(t in count_nouns for t in tokens[1:]):
+        return True
+    if tokens[-1] == "total" and all(t in count_nouns for t in tokens[:-1]):
+        return True
+    if tokens in (["sum", "of", "squares"], ["check", "sum"]):
+        return True
+    if tokens[-1] == "value" and all(
+        t in _VALUE_CONFIG_PREFIXES for t in tokens[:-1]
+    ):
+        return True
+    return False
+
+
 def _is_unrecognised_numeric_name(name: str) -> bool:
     """True when name detection has no opinion about a name at all.
 
-    The undeclared-amount warning (#81) targets exactly this:
-    ``xyz`` could be money and nothing can see it. Names the
-    heuristic already judged benign (``price_id``, ``total_pages``,
-    ``max_value``, ``quantity``, ``account_id``) carry a known
-    token and must not warn — warning on them is the noise that
-    teaches operators to ignore warnings.
+    The undeclared-amount warning (#81) and strict mode (#84, #103)
+    target unknown numeric names like ``xyz``, ``premium``, or
+    ``max_premium``. Only exact whole-name matches to known benign
+    shapes (e.g. ``price_id``, ``total_pages``, ``max_value``,
+    ``quantity``, ``account_id``) are exempt.
     """
     if _is_amount_key(name):
         return False
-    known = (
-        _AMOUNT_TOKENS | _SECONDARY_MONEY_TOKENS | _NON_AMOUNT_TOKENS
-        | _NON_AMOUNT_SUFFIX_TOKENS | _CURRENCY_TOKENS
-        | _COUNT_TOTAL_PREFIXES | _VALUE_CONFIG_PREFIXES
-        | {"total", "sum", "value", "minor", "per", "of", "check"}
-    )
     tokens = _name_tokens(name)
     if not tokens:
         # Non-empty non-ASCII / symbol-only name (e.g. "रकम", "金额"):
         # detection cannot classify it, so treat as unrecognised (#94).
         return bool(name.strip())
-    return not any(t in known for t in tokens)
+    return not _is_known_benign_numeric_name(tokens)
 
 
 @dataclass
@@ -934,7 +965,11 @@ def _scan_arguments(arguments: dict[str, Any]) -> _ArgumentScan:
             for key, item in value.items():
                 if isinstance(key, str):
                     by_name.setdefault(key, []).append(item)
-                if isinstance(item, (Mapping, list, tuple, set, frozenset)) \
+                elif isinstance(key, (bytes, bytearray)):
+                    decoded_key = bytes(key).decode("utf-8", errors="ignore")
+                    if decoded_key:
+                        by_name.setdefault(decoded_key, []).append(item)
+                if isinstance(item, (Mapping, list, tuple, set, frozenset, deque)) \
                         or hasattr(item, "model_dump") \
                         or (is_dataclass(item)
                             and not isinstance(item, type)):
@@ -943,9 +978,14 @@ def _scan_arguments(arguments: dict[str, Any]) -> _ArgumentScan:
         named: Iterable[tuple[str, Any]] | None = None
         children: list[Any] = []
         if isinstance(value, Mapping):
-            named = [
-                (k, v) for k, v in value.items() if isinstance(k, str)
-            ]
+            named = []
+            for k, v in value.items():
+                if isinstance(k, str):
+                    named.append((k, v))
+                elif isinstance(k, (bytes, bytearray)):
+                    decoded_k = bytes(k).decode("utf-8", errors="ignore")
+                    if decoded_k:
+                        named.append((decoded_k, v))
             children = list(value.values())
         elif hasattr(value, "_fields") and isinstance(value, tuple):
             # NamedTuple: fields are named values, not a bare tuple.
@@ -954,7 +994,7 @@ def _scan_arguments(arguments: dict[str, Any]) -> _ArgumentScan:
                 for f in getattr(value, "_fields")
             ]
             children = [v for _k, v in named]
-        elif isinstance(value, (list, tuple, set, frozenset)):
+        elif isinstance(value, (list, tuple, set, frozenset, deque)):
             children = list(value)
         elif is_dataclass(value) and not isinstance(value, type):
             try:
@@ -987,7 +1027,7 @@ def _scan_arguments(arguments: dict[str, Any]) -> _ArgumentScan:
         for child in reversed(children):
             # Scalars cannot hide named values; only containers and
             # model-like objects go on the stack.
-            if isinstance(child, (Mapping, list, tuple, set, frozenset)) \
+            if isinstance(child, (Mapping, list, tuple, set, frozenset, deque)) \
                     or hasattr(child, "model_dump") \
                     or (is_dataclass(child) and not isinstance(child, type)):
                 stack.append((child, depth + 1))
@@ -1239,7 +1279,11 @@ class ApprovalRule:
         arguments: dict[str, Any],
         _scan: _ArgumentScan | None = None,
     ) -> bool:
-        if tool_name != self.tool and tool_name.strip() != self.tool.strip():
+        if (
+            tool_name != self.tool
+            and _strip_format_and_nfkc(tool_name).strip()
+            != _strip_format_and_nfkc(self.tool).strip()
+        ):
             return False
         if self.gt is None and self.lt is None and self.equals is None:
             # Predicate-less rule: always require approval for this
@@ -1939,10 +1983,13 @@ class HumanApprovalGate:
         """
         if self._unclassified_numeric != "deny":
             return False
-        stripped_tool = tool_name.strip()
+        canon_tool = _strip_format_and_nfkc(tool_name).strip()
         thresholds = [
             rule for rule in self.rules
-            if (rule.tool == tool_name or rule.tool.strip() == stripped_tool)
+            if (
+                rule.tool == tool_name
+                or _strip_format_and_nfkc(rule.tool).strip() == canon_tool
+            )
             and (rule.gt is not None or rule.lt is not None)
         ]
         if not thresholds:
@@ -1957,19 +2004,29 @@ class HumanApprovalGate:
             if "." not in n
         } | {
             rule.argument for rule in self.rules
-            if (rule.tool == tool_name or rule.tool.strip() == stripped_tool)
+            if (
+                rule.tool == tool_name
+                or _strip_format_and_nfkc(rule.tool).strip() == canon_tool
+            )
             and "." not in rule.argument
         }
         if self.auth_method_amount_argument:
             exempt.add(self.auth_method_amount_argument)
         for name, found in scan.by_name.items():
-            if name in exempt:
+            canonical_name = _strip_format_and_nfkc(name).strip()
+            obfuscated = canonical_name != name
+            if not obfuscated and name in exempt:
                 continue
-            obfuscated = _strip_format_and_nfkc(name) != name
-            if not obfuscated and not _is_unrecognised_numeric_name(name):
+            if (
+                not obfuscated
+                and not _is_unrecognised_numeric_name(name)
+                and not _is_amount_key(name)
+            ):
                 continue
             for value in found:
                 if not _is_numeric_looking(value):
+                    if _may_be_formatted_amount(value):
+                        return True
                     continue
                 if _is_nonfinite_number(value):
                     return True

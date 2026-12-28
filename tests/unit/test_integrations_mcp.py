@@ -441,3 +441,45 @@ def test_crewai_raising_tool_is_executed_failure(
     (span,) = _spans(tracer)
     assert span.status == "ERROR"
     assert span.attributes["decision"] == "ERROR"
+
+
+# ---------------------------------------------------------------------------
+# Issue #44: Real MCP stdio server example (payments & refunds end-to-end)
+# ---------------------------------------------------------------------------
+
+
+def test_issue44_real_mcp_stdio_payments_example() -> None:
+    """Exercise examples/mcp_real_server.py against a real MCP subprocess."""
+    import asyncio
+    import importlib.util
+    from pathlib import Path
+
+    pytest.importorskip("mcp")
+
+    example_path = Path(__file__).resolve().parents[2] / "examples" / "mcp_real_server.py"
+    spec = importlib.util.spec_from_file_location("mcp_real_server", example_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    outcome = asyncio.run(mod.run_demo())
+    results = outcome["results"]
+
+    assert results["allow_balance"]["is_error"] is False
+    assert results["allow_small_refund"]["is_error"] is False
+    assert results["allow_balance_2"]["is_error"] is False
+
+    assert results["deny_large_refund"]["is_error"] is True
+    assert "approval_rejected" in results["deny_large_refund"]["text"]
+    assert results["deny_unallowlisted"]["is_error"] is True
+    assert "not_allowlisted" in results["deny_unallowlisted"]["text"]
+    assert results["deny_over_budget"]["is_error"] is True
+    assert "budget" in results["deny_over_budget"]["text"].lower()
+
+    executed = outcome["server_executed"]
+    assert [c["tool"] for c in executed] == [
+        "get_balance",
+        "refund_payment",
+        "get_balance",
+    ]
+    assert executed[1]["arguments"]["amount_inr"] == 450.0

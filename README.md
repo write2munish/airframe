@@ -126,6 +126,7 @@ airframe report            # aggregate denials by kind/tool/reason (--json for C
 
 | Example | Shows |
 | :--- | :--- |
+| [`mcp_real_server.py`](examples/mcp_real_server.py) | Real MCP stdio server governed end-to-end — payments, refunds, allowlist, approval, budget (`[mcp]` extra) |
 | [`mcp_governance.py`](examples/mcp_governance.py) | MCP tool calls governed — allowlist, approval, budget, audit (mock server) |
 | [`langgraph_governance.py`](examples/langgraph_governance.py) | Governance mounted on LangGraph tools |
 | [`openai_agents_governance.py`](examples/openai_agents_governance.py) | Governance mounted on OpenAI Agents SDK tools |
@@ -214,10 +215,10 @@ Setting `OTEL_EXPORTER_OTLP_ENDPOINT` also enables the bridge. Installing the ex
 
 ## Roadmap & honest limits
 
-**Shipped:** allowlists, argument-aware & identity-bound approvals, call-bound single-use approval tokens (#52), `policy.yaml` front door (#34), atomic budget gating, executable guards, Presidio PII sensor, JSONL/OTel traces, MCP / LangGraph / OpenAI Agents SDK / CrewAI adapters, denial report CLI.
+**Shipped:** allowlists, argument-aware & identity-bound approvals, call-bound single-use approval tokens (#52), `policy.yaml` front door (#34), real MCP stdio server example (#44), atomic budget gating, executable guards, Presidio PII sensor, JSONL/OTel traces, MCP / LangGraph / OpenAI Agents SDK / CrewAI adapters, denial report CLI.
 
 **Next:**
-1. **Real MCP server example** (#44) & **velocity / structuring checks** (#49)
+1. **Velocity / structuring checks** (#49)
 2. **Durable approval gate** — pause, persist, resume (#10)
 3. **Prompt-injection sensor** (#12) & **Google ADK adapter** (#38)
 4. **Signed, exportable audit traces** (#47)

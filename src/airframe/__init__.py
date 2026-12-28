@@ -56,7 +56,7 @@ from airframe.sensors import (
 from airframe.telemetry import AirframeTracer
 from airframe.tools import ToolExecutionResult, ToolRegistry, ToolRunner
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "ALLOW_ALL_TOOLS",

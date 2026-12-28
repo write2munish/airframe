@@ -1960,6 +1960,126 @@ def test_issue103_strict_mode_whole_name_exemption_and_formatted_values(
         assert len(executed) == 1
 
 
+@pytest.mark.parametrize(
+    ("premium_value", "expect_denied"),
+    [
+        ("1,000,000", True),
+        ("$10,000", True),
+        ("ten lakh", True),
+        (b"1000000", True),
+        (b"1,000,000", True),
+        ("1000000".encode("utf-16"), True),
+        ("ten lakh".encode("utf-16"), True),
+        (bytearray(b"1000000"), True),
+        ([1_000_000], True),
+        (["1,000,000"], True),
+        ((1_000_000,), True),
+        ({"nested": 1_000_000}, True),
+        ("standard", False),
+    ],
+)
+@pytest.mark.parametrize("pinned_amount", [None, "fee"])
+def test_issue103_strict_encoded_premium_fails_closed_all_paths(
+    premium_value: Any,
+    expect_denied: bool,
+    pinned_amount: str | None,
+) -> None:
+    args = {"fee": 10, "premium": premium_value}
+
+    # 1. ApprovalRule path
+    rule_gate = HumanApprovalGate(
+        rules=[ApprovalRule("charge", "fee", gt=100)],
+        unclassified_numeric="deny",
+    )
+    assert rule_gate.requires_approval("charge", args) is expect_denied
+
+    # 2. Step-up threshold path
+    step_gate = HumanApprovalGate(
+        allowed_auth_methods=["passkey"],
+        auth_method_amount_threshold=100,
+        unclassified_numeric="deny",
+    )
+    assert step_gate.requires_approval("charge", args) is expect_denied
+
+    # 3. Delegation ceiling path (both unpinned and pinned amount_argument)
+    del_gate = HumanApprovalGate(unclassified_numeric="deny")
+    decision = ApprovalDecision(
+        approved=True,
+        approver="alice",
+        delegation=Delegation(max_amount=100, amount_argument=pinned_amount),
+    )
+    if expect_denied:
+        with pytest.raises(ApprovalRejectedError) as exc_info:
+            del_gate.request_approval(
+                "charge",
+                lambda _r, d=decision: d,
+                tool_name="charge",
+                arguments=args,
+            )
+        assert exc_info.value.reason_code is DenialReason.DELEGATION_CEILING
+    else:
+        approved = del_gate.request_approval(
+            "charge",
+            lambda _r, d=decision: d,
+            tool_name="charge",
+            arguments=args,
+        )
+        assert approved.approved is True
+
+
+def test_issue103_strict_deque_and_memoryview_fail_closed() -> None:
+    from collections import deque
+
+    rule_gate = HumanApprovalGate(
+        rules=[ApprovalRule("charge", "fee", gt=100)],
+        unclassified_numeric="deny",
+    )
+    step_gate = HumanApprovalGate(
+        allowed_auth_methods=["passkey"],
+        auth_method_amount_threshold=100,
+        unclassified_numeric="deny",
+    )
+    del_gate = HumanApprovalGate(unclassified_numeric="deny")
+    decision = ApprovalDecision(
+        approved=True,
+        approver="alice",
+        delegation=Delegation(max_amount=100),
+    )
+
+    for value in (deque([1_000_000]), deque(["1,000,000"]), memoryview(b"1000000")):
+        args = {"fee": 10, "premium": value}
+        assert rule_gate.requires_approval("charge", args) is True
+        assert step_gate.requires_approval("charge", args) is True
+        with pytest.raises(ApprovalRejectedError) as exc_info:
+            del_gate.request_approval(
+                "charge",
+                lambda _r, d=decision: d,
+                tool_name="charge",
+                arguments=args,
+            )
+        assert exc_info.value.reason_code in (
+            DenialReason.DELEGATION_CEILING,
+            DenialReason.INVALID_APPROVAL,
+        )
+
+
+def test_issue103_strict_obfuscated_amount_sibling_fails_closed_when_pinned() -> None:
+    del_gate = HumanApprovalGate(unclassified_numeric="deny")
+    decision = ApprovalDecision(
+        approved=True,
+        approver="alice",
+        delegation=Delegation(max_amount=100, amount_argument="fee"),
+    )
+    with pytest.raises(ApprovalRejectedError) as exc_info:
+        del_gate.request_approval(
+            "charge",
+            lambda _r: decision,
+            tool_name="charge",
+            arguments={"fee": 10, "ｆｅｅ": 1_000_000},
+        )
+    assert exc_info.value.reason_code is DenialReason.DELEGATION_CEILING
+
+
 # ---------------------------------------------------------------------------
 # Issue #107 items 1 & 7: Padded/invisible tool names and scan blind spots
 # ---------------------------------------------------------------------------

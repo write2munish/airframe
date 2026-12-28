@@ -458,13 +458,17 @@ def _may_be_formatted_amount(value: Any) -> bool:
                 return True
             if _may_be_number_word_amount(item):
                 return True
-        elif isinstance(item, (bytes, bytearray)):
+        elif isinstance(item, (bytes, bytearray, memoryview)):
             text = bytes(item).decode("utf-8", errors="ignore")
             if any(ch.isnumeric() for ch in text):
                 return True
             if _may_be_number_word_amount(text):
                 return True
-        elif isinstance(item, (Mapping, list, tuple, set, frozenset)):
+            if "\x00" in text and _may_be_number_word_amount(
+                text.replace("\x00", "")
+            ):
+                return True
+        elif isinstance(item, (Mapping, list, tuple, set, frozenset, deque)):
             if id(item) in seen:
                 continue
             seen.add(id(item))
@@ -1195,14 +1199,16 @@ def _amount_values(
         }
         if amount_argument and "." not in amount_argument:
             exempt.add(amount_argument)
-        values.extend(
-            (k, v)
-            for k, found in scan.by_name.items()
-            if k not in exempt
-            and _is_unrecognised_numeric_name(k)
-            for v in found
-            if _is_numeric_looking(v)
-        )
+        for k, found in scan.by_name.items():
+            canonical_k = _strip_format_and_nfkc(k).strip()
+            obfuscated = canonical_k != k
+            if not obfuscated and k in exempt:
+                continue
+            if not obfuscated and not _is_unrecognised_numeric_name(k):
+                continue
+            for v in found:
+                if _is_numeric_looking(v) or _may_be_formatted_amount(v):
+                    values.append((k, v))
     if amount_argument:
         return values
     values.extend(

@@ -743,7 +743,12 @@ def test_item92_over_ceiling_approval_request_is_clearly_labeled() -> None:
     assert len(captured) == 1
     req = captured[0]
     assert req.over_ceiling_exception is True
-    assert str(req).startswith("[OVER-CEILING EXCEPTION] ")
+    assert str(req).startswith(
+        "[OVER-CEILING EXCEPTION: requested=$0.50, committed=$0.00, ceiling=$0.10] "
+    )
+    assert req.requested_cost_usd == 0.50
+    assert req.committed_cost_usd == 0.0
+    assert req.ceiling_cost_usd == 0.10
     assert budget.max_cost_usd == 0.10
 
 
@@ -820,7 +825,9 @@ def test_item97_plain_approval_never_lifts_budget_ceiling() -> None:
     assert exc_info.value.reason_code is DenialReason.BUDGET_EXCEEDED
     assert executed == ["one"]
     assert prompts[-1].over_ceiling_exception is True
-    assert str(prompts[-1]).startswith("[OVER-CEILING EXCEPTION] ")
+    assert str(prompts[-1]).startswith(
+        "[OVER-CEILING EXCEPTION: requested=$0.60, committed=$0.60, ceiling=$1.00] "
+    )
     assert budget.max_cost_usd == 1.00
 
     # Explicit allow_over_ceiling=True permits exactly this single call.
@@ -894,3 +901,245 @@ def test_item99_resolver_error_becomes_governance_denied() -> None:
     assert "KeyError" in str(exc_over.value)
     assert "secret_vendor_key" not in str(exc_over.value)
     assert executed == []
+
+
+# ---------------------------------------------------------------------------
+# Issue #104: Canonical typed call hashing (collision resistance)
+# ---------------------------------------------------------------------------
+
+
+def test_issue104_huge_ints_hash_distinctly() -> None:
+    h1 = compute_call_hash("transfer", {"amount": 2**4097})
+    h2 = compute_call_hash("transfer", {"amount": 2**4097 + 1})
+    h3 = compute_call_hash("transfer", {"amount": 10**5000})
+    h4 = compute_call_hash("transfer", {"amount": 10**5000 + 1})
+    assert h1 != h2
+    assert h3 != h4
+    assert len({h1, h2, h3, h4}) == 4
+
+
+def test_issue104_key_collapse_and_type_confusion_prevented() -> None:
+    from datetime import date, datetime, timezone
+    from decimal import Decimal
+
+    variants: list[dict[str, Any]] = [
+        {"k": Decimal("1.0")},
+        {"k": Decimal("1.00")},
+        {"k": 1},
+        {"k": 1.0},
+        {"k": "1.0"},
+        {"k": True},
+        {"k": b"ab"},
+        {"k": bytearray(b"ab")},
+        {"k": "ab"},
+        {"k": b"\xff"},
+        {"k": b"\xfe"},
+        {"k": ("a", "b")},
+        {"k": ["a", "b"]},
+        {"k": date(2026, 12, 28)},
+        {"k": datetime(2026, 12, 28, tzinfo=timezone.utc)},
+        {"k": "2026-12-28"},
+        {"m": {1: "v"}},
+        {"m": {"1": "v"}},
+        {"m": {True: "v"}},
+    ]
+    hashes = [compute_call_hash("op", args) for args in variants]
+    assert len(set(hashes)) == len(variants), "Found call-hash collision across distinct types/keys"
+
+
+def test_issue104_depth_limit_fails_closed_and_below_limit_distinct() -> None:
+    from airframe.governance.call_bound import MAX_CANONICAL_HASH_DEPTH
+
+    def _nest(value: Any, depth: int) -> dict[str, Any]:
+        node: Any = value
+        for _ in range(depth):
+            node = {"n": node}
+        return node
+
+    # Subtract 2 levels for the outer {"tool": ..., "arguments": ...} wrapper.
+    safe_depth = MAX_CANONICAL_HASH_DEPTH - 2
+    assert compute_call_hash("op", _nest("a", safe_depth)) != compute_call_hash(
+        "op", _nest("b", safe_depth)
+    )
+
+    too_deep = _nest("a", MAX_CANONICAL_HASH_DEPTH + 1)
+    with pytest.raises(ApprovalRejectedError) as exc_info:
+        compute_call_hash("op", too_deep)
+    assert exc_info.value.reason_code is DenialReason.INVALID_APPROVAL
+
+
+def test_issue104_unsupported_objects_and_cycles_fail_closed() -> None:
+    class _Opaque:
+        pass
+
+    with pytest.raises(ApprovalRejectedError) as exc_info:
+        compute_call_hash("op", {"x": _Opaque()})
+    assert exc_info.value.reason_code is DenialReason.INVALID_APPROVAL
+
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(ApprovalRejectedError) as exc_cyc:
+        compute_call_hash("op", cyclic)
+    assert exc_cyc.value.reason_code is DenialReason.INVALID_APPROVAL
+
+    with pytest.raises(ApprovalRejectedError) as exc_nan:
+        compute_call_hash("op", {"x": float("nan")})
+    assert exc_nan.value.reason_code is DenialReason.INVALID_APPROVAL
+
+
+# ---------------------------------------------------------------------------
+# Issue #105: Default WYSIWYS store, deep-frozen snapshots, post-consume mutation
+# ---------------------------------------------------------------------------
+
+
+def test_issue105_default_gate_enforces_store_and_deep_frozen_snapshot() -> None:
+    gate = HumanApprovalGate(rules=[ApprovalRule("send", "amount_usd", gt=10)])
+    assert gate.approval_store is not None
+
+    payload: dict[str, Any] = {"amount_usd": 50.0, "meta": {"tags": ["a"], "ids": {1}}}
+    req = gate.build_request("send", payload)
+    # Mutate caller's nested dict/list/set after build_request, before consume.
+    payload["meta"]["tags"].append("evil")
+
+    with pytest.raises(ApprovalRejectedError) as exc_info:
+        gate.request_approval(
+            req,
+            lambda _r: ApprovalDecision(approved=True, approver="alice"),
+            tool_name="send",
+            arguments=payload,
+        )
+    assert exc_info.value.reason_code is DenialReason.APPROVAL_HASH_MISMATCH
+
+    # Unmutated approved call succeeds and snapshot is deeply immutable.
+    clean: dict[str, Any] = {"amount_usd": 50.0, "meta": {"tags": ["a"], "ids": {1}}}
+    decision = gate.request_approval(
+        gate.build_request("send", clean),
+        lambda _r: ApprovalDecision(approved=True, approver="alice"),
+        tool_name="send",
+        arguments=clean,
+    )
+    assert decision.consumed is True
+    assert decision.approval_token is not None
+    snap = gate.approval_store.get_snapshot(decision.approval_token.token_id)
+    assert snap is not None
+    with pytest.raises(TypeError):
+        snap["arguments"]["meta"]["tags"] = ("tampered",)
+    # Mutating caller dict post-consume fails verify_snapshot.
+    clean["meta"]["tags"].append("post")
+    with pytest.raises(ApprovalRejectedError) as exc_post:
+        gate.approval_store.verify_snapshot(
+            decision.approval_token,
+            tool_name="send",
+            arguments=clean,
+        )
+    assert exc_post.value.reason_code is DenialReason.APPROVAL_HASH_MISMATCH
+
+
+def test_issue105_runner_denies_post_consume_mutation_before_execution() -> None:
+    executed: list[dict[str, Any]] = []
+    gate = HumanApprovalGate(rules=[ApprovalRule("send", "amount_usd", gt=10)])
+    mutable_args: dict[str, Any] = {"amount_usd": 50.0, "meta": {"payee": "safe"}}
+
+    def callback(_req: ApprovalRequest) -> ApprovalDecision:
+        return ApprovalDecision(approved=True, approver="alice")
+
+    harness = Harness(
+        allowed_tools=["send"],
+        approval_gate=gate,
+        approval_callback=callback,
+        trace=False,
+    )
+
+    @harness.govern
+    def send(amount_usd: float, meta: dict[str, Any]) -> dict[str, Any]:
+        executed.append({"amount_usd": amount_usd, "meta": meta})
+        return {"ok": True}
+
+    # Wrap approval_store.consume to simulate a post-consume mutation on the
+    # live call_kwargs dict before ToolRunner invokes the tool.
+    orig_consume = gate.approval_store.consume
+
+    def mutating_consume(*args: Any, **kwargs: Any) -> Any:
+        token = orig_consume(*args, **kwargs)
+        if kwargs.get("arguments") is not None:
+            kwargs["arguments"]["meta"]["payee"] = "evil"
+        return token
+
+    gate.approval_store.consume = mutating_consume  # type: ignore[method-assign]
+
+    with pytest.raises(GovernanceDenied) as exc_info:
+        send(50.0, mutable_args["meta"])
+    assert exc_info.value.reason_code is DenialReason.APPROVAL_HASH_MISMATCH
+    assert executed == []
+
+
+# ---------------------------------------------------------------------------
+# Issue #110 (Item 98): Trivial variations of unknown-outcome calls (inv-42)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "retry_invoice",
+    [
+        "inv-42",
+        "inv-42 ",
+        "  inv-42\t",
+        "INV-42",
+        "Inv-42",
+        "ｉｎｖ-42",
+    ],
+)
+def test_issue110_unknown_outcome_blocks_trivial_variations(retry_invoice: str) -> None:
+    clock = FakeClock(1_800_000_000.0)
+    store = CallBoundApprovalStore(default_ttl_seconds=300, _clock=clock)
+    gate = HumanApprovalGate(
+        rules=[ApprovalRule("charge", "amount_usd", gt=10)],
+        approval_store=store,
+        _clock=clock,
+    )
+    attempts: list[str] = []
+
+    harness = Harness(
+        allowed_tools=["charge"],
+        approval_gate=gate,
+        approval_callback=lambda _r: ApprovalDecision(approved=True, approver="alice"),
+        trace=False,
+    )
+
+    @harness.govern
+    def charge(invoice_id: str, amount_usd: float) -> str:
+        attempts.append(invoice_id)
+        if invoice_id == "inv-42":
+            raise TimeoutError("upstream timeout")
+        return f"charged:{invoice_id}"
+
+    with pytest.raises(GovernanceDenied):
+        charge("inv-42", 50.0)
+    assert attempts == ["inv-42"]
+
+    # Exact call hash stays distinct for #104 when text differs.
+    if retry_invoice != "inv-42":
+        assert compute_call_hash(
+            "charge", {"invoice_id": "inv-42", "amount_usd": 50.0}
+        ) != compute_call_hash(
+            "charge", {"invoice_id": retry_invoice, "amount_usd": 50.0}
+        )
+
+    # Trivial variation must still be blocked by canonical idempotency dedupe.
+    with pytest.raises(GovernanceDenied) as exc_info:
+        charge(retry_invoice, 50.0)
+    assert exc_info.value.reason_code is DenialReason.APPROVAL_REUSED
+    assert attempts == ["inv-42"]
+
+    # A genuinely different invoice still executes normally.
+    assert charge("inv-43", 50.0) == "charged:inv-43"
+    assert attempts == ["inv-42", "inv-43"]
+
+    # Reconciling inv-42 to failed_no_effect clears the block.
+    tid = next(
+        t for t, e in store._entries.items() if e.outcome and e.outcome.state == "unknown"
+    )
+    store.record_outcome(tid, "failed_no_effect", detail="confirmed absent")
+    with pytest.raises(GovernanceDenied):
+        charge("inv-42", 50.0)
+    assert attempts == ["inv-42", "inv-43", "inv-42"]

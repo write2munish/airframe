@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import inspect
 import logging
@@ -506,9 +507,27 @@ class ToolRunner:
                     arguments=call_kwargs,
                 )
 
+        # 4c. Re-verify the approved call hash right before invocation (#105):
+        # detects post-consume mutations to caller-owned nested dicts/lists/sets
+        # and executes an isolated copy of the verified arguments.
+        exec_kwargs = call_kwargs
+        if approval_token is not None and self.approval_gate.approval_store is not None:
+            try:
+                self.approval_gate.approval_store.verify_snapshot(
+                    approval_token,
+                    tool_name=tool_name,
+                    arguments=call_kwargs,
+                    resolver=self.approval_gate.payload_resolver,
+                    current_policy_version=self.approval_gate.policy_version,
+                )
+            except ApprovalRejectedError:
+                _record_outcome("failed_no_effect", detail="post_consume_mutation")
+                raise
+            exec_kwargs = copy.deepcopy(call_kwargs)
+
         # 5. Invoke with coerced arguments
         try:
-            output = await reg_tool.invoke(call_kwargs)
+            output = await reg_tool.invoke(exec_kwargs)
 
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
             _record_outcome("succeeded")

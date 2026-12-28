@@ -6,7 +6,18 @@ All notable changes to Airframe are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
 ### Added
+- `policy.yaml` front door and `Harness.from_policy()` with the
+  `[yaml]` extra and `airframe check` validator CLI (`version` maps
+  to `gate.policy_version`; exits 1 on warnings unless
+  `--allow-warnings`) (#34, #99, #102).
+- Call-bound single-use approval tokens and WYSIWYS verification:
+  `CallBoundApprovalToken`, `CallBoundApprovalStore`,
+  `payload_resolver` destination resolution before display/hashing,
+  policy-version binding, and explicit `allow_over_ceiling=True`
+  single-call budget exception tokens (#52, #100, #102).
 - Strict mode for unclassified numeric arguments (#84 item 1):
   `unclassified_numeric="deny"` on `Harness`, `HumanApprovalGate`
   and every adapter treats a numeric argument name detection
@@ -16,8 +27,69 @@ All notable changes to Airframe are documented here. The format follows
   only a warning. Default `"warn"` is unchanged. Declaring the
   field classifies it; `amount_arguments={"tool": []}` asserts
   the tool moves no money and turns strict mode off for that tool.
+- Real MCP stdio payments/refunds server example
+  (`examples/mcp_real_server.py`) using the official `mcp` SDK
+  (`MCPServer` on `mcp 2.x` with `FastMCP` fallback on `1.x`),
+  with `AirframeTracer` enabled by default and end-to-end tests
+  proving denied calls never cross the wire (#44, #119).
+
+### Changed
+- `CallBoundApprovalStore` is now enabled by default on
+  `HumanApprovalGate`, with deeply frozen immutable snapshots
+  (`MappingProxyType` / `tuple` / `frozenset`) and pre-invocation
+  `verify_snapshot()` checks on isolated deep copies (#105, #117).
+- Over-ceiling approval prompts include exact requested, committed,
+  and ceiling amounts (`[OVER-CEILING EXCEPTION: requested=$...,
+  committed=$..., ceiling=$...]`), and rejected over-ceiling budget
+  exceptions label the reason clearly (#102, #112, #117).
+- Consolidated unit test suite by subsystem (40 → 14 files) with
+  shared `tests/conftest.py` helpers (`FakeClock`, `make_harness`,
+  `assert_denied_without_execution`) and registered `slow` marker
+  (#114, #115).
+- `auth_method_amount_threshold` exposed as a validated property on
+  `HumanApprovalGate` (#102).
+
+### Security
+- Canonical typed binary call encoding (`_canonical_encode`) with
+  strict length prefixing, depth cap (`MAX_CANONICAL_HASH_DEPTH =
+  64`), arbitrary-precision ints, exact `Decimal`, distinct key
+  types, and fail-closed rejection of cycles, `NaN`, and
+  unsupported types (#104, #117).
+- Fixed strict-mode exemption matching to require exact canonical
+  whole-name matches (`max_premium` and obfuscated variants fail
+  closed), closed formatted/bytes/bytearray/memoryview/list/tuple/
+  deque/UTF-16 gaps across `ApprovalRule`, `Delegation` ceiling,
+  and step-up threshold checks, and made `canonical_call_payload`
+  fail closed on `copy.deepcopy` errors (#103, #118, #121).
+- Enforced WYSIWYS snapshot verification and `copy.deepcopy`
+  isolation on the over-ceiling budget exception path by forwarding
+  `over_ceiling_decision.approval_token` into `ToolRunner.execute`
+  across all call sites (`trace=True`, `trace=False`,
+  `audit_policy="best_effort"`) (#105, #121).
+- Separate `compute_idempotency_hash` (NFKC/strip/casefold) with
+  `_unknown_idempotency_hashes` blocks trivial retry variations of
+  unknown-outcome calls (#110, #117).
+- Closed high-severity governance bugs: protected parameter
+  handling, fullwidth strict-mode bypass, exact float/Decimal
+  comparison precision, and whitespace rule mismatch (#93, #94,
+  #95, #96, #98).
+- Hardened `RegisteredTool.invoke()` binding against positional
+  shifts and closed NFKC/`Cf`-strip tool-name matching and
+  `bytes`/`bytearray`/`deque` scanner gaps (#106, Ref #107 items 1
+  & 7, #118).
 
 ### Fixed
+- Blocked plain approval (`approved=True` without
+  `allow_over_ceiling=True`) from executing over-ceiling calls
+  (#109, #113).
+- Wrapped `payload_resolver` errors in `canonical_call_payload()`
+  as `ApprovalRejectedError(INVALID_APPROVAL)` naming only the
+  exception class (#111, #113).
+- Pre-review `call_hash` binding prevents payee swaps during human
+  review, and outcome tracking now covers normal approved calls via
+  `_unknown_call_hashes` (#102).
+- Stabilized linear-time `_may_be_number_word_amount` scaling test
+  (Ref #107 item 8, #102, #113).
 - Formatted money strings in weaker money-word fields
   (`balance_due="1,000,000"`, `"$10,000,000"`, `"10 lakh"`)
   executed under delegation ceilings and step-up thresholds:
@@ -67,6 +139,11 @@ All notable changes to Airframe are documented here. The format follows
   OpenAI Agents, CrewAI) (#84 item 4).
 - `total_at_checkout`, `total_charged` and `total_refunded` now
   bind step-up thresholds and delegation ceilings (#84 item 5).
+
+### Documentation
+- Rewrote `README.md` for clearer positioning, MCP quickstart, and
+  scannability; updated `docs/API.md` and `CONTRIBUTING.md`
+  (#92, #97, #102, #114, #119).
 
 ## [0.5.0] - 2026-12-26
 

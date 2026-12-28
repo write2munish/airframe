@@ -12,6 +12,9 @@
    Item 86 (follow-up): that fix dropped formatted money
    strings (``balance_due="1,000,000"``) whole; digit-bearing
    unparseable values fail closed again, digit-free text passes.
+   Item 86b (#88): spelled-out amounts (``"ten lakh"``) are
+   digit-free too; a scale word fails closed, a bare cardinal
+   (``"one day"``) still passes.
 4. ``airframe info`` dropped ``[pii]``/``[langgraph]`` as rich
    markup and listed only LangGraph (pinned in test_cli.py).
 5. ``total_at_checkout`` / ``total_charged`` missed step-up
@@ -380,6 +383,110 @@ def test_formatted_money_nested_weaker_field_fails_closed() -> None:
     ],
 )
 def test_digit_free_weaker_fields_still_pass(
+    name: str, value: Any
+) -> None:
+    gate = HumanApprovalGate()
+    decision = _approve_with_ceiling(
+        gate, {"amount": 5, name: value}, tool="settle")
+    assert decision.approved
+    assert not _step_up_gate().requires_approval(
+        "settle", {"amount": 5, name: value})
+
+
+# --- item 86b (#88): spelled-out amounts in weaker fields ---
+#
+# "ten lakh" / "one million dollars" carry no digit, so the
+# #86 digit line let them execute under ceilings/step-up.
+# Trigger is a scale word (hundred/dozen/thousand/lakh/crore/
+# million/...), alone or after a cardinal; ambiguous units
+# (k/grand/lac, currency) count only after a cardinal. A bare
+# cardinal is ordinary who/where/when text and still passes.
+# Both directions, ceiling and step-up, beside a small amount.
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("balance_due", "ten lakh"),
+        ("balance_due", "one million dollars"),
+        ("payment_due", "five thousand"),
+        ("balance_due", "two crore"),
+        ("balance_due", "three billion"),
+        ("balance_due", "a hundred"),
+        ("balance_due", "one hundred"),
+        ("balance_due", "two dozen"),
+        ("balance_due", "a dozen"),
+        ("balance_due", "million"),  # scale word alone
+        ("balance_due", "lakh"),
+        ("balance_due", "hundreds"),
+        ("balance_due", "TEN LAKH"),  # case
+        ("balance_due", "ten-lakh"),  # hyphenated
+        ("balance_due", "one-million-dollar"),
+        ("balance_due", "ten k"),  # ambiguous unit + cardinal
+        ("balance_due", "ten-k"),
+        ("balance_due", "ten grand"),
+        ("balance_due", "ten lac"),
+        ("balance_due", "ten dollars"),  # cardinal + currency
+        ("balance_due", "one dollar"),
+        ("balance_due", "few lakh"),  # quantifier + scale
+        ("balance_due", "several crore"),
+        ("balance_due", "couple of dozen"),
+        ("balance_due", "first million"),  # ordinal + scale
+        ("balance_due", "tenlakh"),  # concatenated
+        ("balance_due", "fivehundred"),
+        ("balance_due", "tendollars"),
+        ("balance_due", "milliondollars"),
+        ("balance_due", "दस लाख"),  # Hindi: das lakh
+        ("balance_due", "एक करोड़"),  # Hindi: ek crore
+        ("paid_by", "ten lakh"),  # other weaker name
+        ("balance_due", ["ten lakh"]),  # hidden one level down
+        ("balance_due", {"x": "ten lakh"}),
+        ("balance_due", b"ten lakh"),
+    ],
+)
+def test_number_word_weaker_fields_fail_closed(
+    name: str, value: Any
+) -> None:
+    gate = HumanApprovalGate()
+    with pytest.raises(Exception, match="verified"):
+        _approve_with_ceiling(
+            gate, {"amount": 5, name: value}, tool="settle")
+    assert _step_up_gate().requires_approval(
+        "settle", {"amount": 5, name: value})
+
+
+def test_number_word_nested_weaker_field_fails_closed() -> None:
+    gate = HumanApprovalGate()
+    arguments = {"amount": 5, "payment": {"balance_due": "ten lakh"}}
+    with pytest.raises(Exception, match="verified"):
+        _approve_with_ceiling(gate, arguments, tool="settle")
+    assert _step_up_gate().requires_approval("settle", arguments)
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("refund_to", "card"),
+        ("paid_by", "alice"),
+        ("payment_due", "tomorrow"),
+        ("balance_due", "one"),  # bare cardinal
+        ("balance_due", "two"),
+        ("balance_due", "ten"),
+        ("payment_due", "one day"),
+        ("refund_to", "two accounts"),
+        ("payment_due", "one-time"),
+        ("refund_to", "a card"),  # article, no scale/unit
+        ("deposit_account", "an account"),
+        ("refund_to", "dollar account"),  # currency alone
+        ("deposit_account", "rupee account"),
+        ("paid_by", "grand hotel"),  # grand alone
+        ("paid_by", "Lakhan"),  # scale as substring, not token
+        ("paid_by", "Millie"),
+        ("deposit_account", {"bank": "one"}),
+        ("balance_due", b"card"),
+    ],
+)
+def test_bare_cardinal_weaker_fields_still_pass(
     name: str, value: Any
 ) -> None:
     gate = HumanApprovalGate()

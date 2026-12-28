@@ -8,6 +8,7 @@ import math
 import numbers
 import re
 import time
+import unicodedata
 import warnings
 from asyncio import CancelledError
 from collections.abc import Mapping
@@ -116,12 +117,133 @@ def _is_numeric_looking(value: Any) -> bool:
     merely contains a weaker money word (``refund_to="card"``)
     stop reading as an unverifiable amount (#84 item 3). A
     digit-bearing string that does not parse (``"1,000,000"``) is
-    not numeric-looking either; ``_may_be_formatted_amount``
-    covers that case (#86).
+    not numeric-looking either, and neither is a spelled-out
+    amount (``"ten lakh"``); ``_may_be_formatted_amount`` covers
+    both cases (#86, #88 item 86b).
     """
     return _coerce_amount(value) is not None or _is_nonfinite_number(
         value
     )
+
+
+def _fold_number_word_text(text: str) -> str:
+    """NFKC + lowercase + strip combining marks, for word matching.
+
+    Fullwidth letters fold to ASCII; Devanagari vowel signs /
+    virama (combining marks) are dropped so ``लाख`` and ``करोड़``
+    tokenise as single words instead of splitting at the mark.
+    The Hindi word sets below are folded the same way, so both
+    sides meet in the folded form.
+    """
+    folded = unicodedata.normalize("NFKC", text).lower()
+    return "".join(
+        ch for ch in folded
+        if not unicodedata.category(ch).startswith("M")
+    )
+
+
+def _folded_words(words: Iterable[str]) -> frozenset[str]:
+    return frozenset(_fold_number_word_text(w) for w in words)
+
+
+# Spelled-out amounts (#88 item 86b): ``balance_due="ten lakh"``
+# and ``"one million dollars"`` are digit-free, so the #86 digit
+# line let them execute under ceilings/step-up that released
+# 0.5.0 denied. The trigger is a scale word, not a cardinal:
+# a bare cardinal is ordinary text in a who/where/when field
+# (``payment_due="one day"``, ``refund_to="two accounts"``) and
+# still passes, while a scale word in such a field is money
+# shorthand (``"million"``, ``"ten lakh"``, ``"a hundred"``,
+# ``"two dozen"``) and stays unverifiable. Ambiguous shorthands
+# (``k``, ``grand``, ``lac``) and currency units count only
+# after a cardinal/article/quantifier (``"ten k"``,
+# ``"ten dollars"``), never alone (``"grand hotel"``,
+# ``"dollar account"``). Token equality, not substrings, so
+# names like ``"Lakhan"`` / ``"Millie"`` pass; concatenated
+# forms (``"tenlakh"``) are matched whole.
+_CARDINAL_WORDS = _folded_words({
+    "zero", "one", "two", "three", "four", "five", "six",
+    "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+    "eighteen", "nineteen", "twenty", "thirty", "forty",
+    "fifty", "sixty", "seventy", "eighty", "ninety",
+    # Hindi cardinals (folded): ek, do, teen, ... nabbe.
+    "एक", "दो", "तीन", "चार", "पाँच", "छह", "सात", "आठ",
+    "नौ", "दस", "ग्यारह", "बारह", "तेरह", "चौदह", "पंद्रह",
+    "सोलह", "सत्रह", "अठारह", "उन्नीस", "बीस", "तीस",
+    "चालीस", "पचास", "साठ", "सत्तर", "अस्सी", "नब्बे",
+})
+# Words that can stand where a cardinal stands before a scale /
+# unit: articles (``a hundred``), quantifiers (``few lakh``,
+# ``half dozen``) and ordinals (``first million``).
+_CARDINAL_LIKE_WORDS = _CARDINAL_WORDS | _folded_words({
+    "a", "an", "half", "quarter", "few", "several", "couple",
+    "first", "second", "third", "fourth", "fifth", "sixth",
+    "seventh", "eighth", "ninth", "tenth", "eleventh",
+    "twelfth", "thirteenth", "fourteenth", "fifteenth",
+    "sixteenth", "seventeenth", "eighteenth", "nineteenth",
+    "twentieth", "thirtieth", "fortieth", "fiftieth",
+    "sixtieth", "seventieth", "eightieth", "ninetieth",
+})
+# Scale words that read as an amount on their own in a weaker
+# money-word field, singular or plural.
+_SCALE_WORDS = _folded_words({
+    "hundred", "hundreds", "dozen", "dozens", "thousand",
+    "thousands", "lakh", "lakhs", "crore", "crores",
+    "million", "millions", "billion", "billions", "trillion",
+    "trillions", "quadrillion", "quadrillions", "hazaar",
+    "hazar",
+    # Hindi scales (folded): sau, hazaar, lakh, crore.
+    "सौ", "हज़ार", "हजार", "लाख", "करोड़",
+})
+# Units that read as an amount only after a cardinal-like word.
+_UNIT_WORDS_AFTER_CARDINAL = _folded_words({
+    "k", "grand", "lac", "lacs",
+    "dollar", "dollars", "rupee", "rupees", "euro", "euros",
+    "pound", "pounds", "yen", "cent", "cents", "paisa",
+    "paise", "buck", "bucks", "percent", "percentage",
+    "रुपया", "रुपये", "रुपए",
+})
+# Concatenated spellings with no separator: ``tenlakh``,
+# ``fivehundred``, ``tendollars``, ``milliondollars``.
+_CONCATENATED_NUMBER_WORDS = frozenset(
+    head + tail
+    for head in _CARDINAL_WORDS | _SCALE_WORDS
+    for tail in _SCALE_WORDS | _UNIT_WORDS_AFTER_CARDINAL
+)
+
+
+def _may_be_number_word_amount(text: str) -> bool:
+    """True when text spells out an amount (#88 item 86b).
+
+    ``"ten lakh"`` / ``"one million dollars"`` / ``"a hundred"``
+    / ``"two dozen"`` / ``"ten k"`` / ``"ten dollars"``: True.
+    ``"card"`` / ``"alice"`` / ``"tomorrow"`` / a bare cardinal
+    (``"one"``, ``"one day"``, ``"two accounts"``): False.
+    """
+    tokens = re.findall(
+        r"[^\W\d_]+", _fold_number_word_text(text)
+    )
+    for i, token in enumerate(tokens):
+        if token in _SCALE_WORDS:
+            return True
+        if token in _CONCATENATED_NUMBER_WORDS:
+            return True
+        if token not in _CARDINAL_LIKE_WORDS:
+            continue
+        following = tokens[i + 1:i + 3]
+        if following and following[0] in _UNIT_WORDS_AFTER_CARDINAL:
+            return True
+        # ``couple of dozen``: quantifier + of + scale/unit.
+        if (
+            len(following) == 2
+            and following[0] == "of"
+            and following[1] in (
+                _SCALE_WORDS | _UNIT_WORDS_AFTER_CARDINAL
+            )
+        ):
+            return True
+    return False
 
 
 def _may_be_formatted_amount(value: Any) -> bool:
@@ -141,9 +263,13 @@ def _may_be_formatted_amount(value: Any) -> bool:
     fails closed. ``str.isnumeric`` rather than ``isdigit`` so
     unicode forms count too (Devanagari/Arabic-Indic/fullwidth
     digits — the plain forms parse via ``Decimal`` anyway —
-    superscripts, Roman numerals, CJK numerals). Containers are
-    searched (cycle-guarded) so ``balance_due=["1,000,000"]``
-    cannot hide the string one level down.
+    superscripts, Roman numerals, CJK numerals). Spelled-out
+    amounts are the same hole without digits (#88 item 86b):
+    ``"ten lakh"`` / ``"one million dollars"`` fail closed via
+    ``_may_be_number_word_amount``, while a bare cardinal
+    (``"one day"``) still passes. Containers are searched
+    (cycle-guarded) so ``balance_due=["1,000,000"]`` — or
+    ``["ten lakh"]`` — cannot hide the string one level down.
     """
     stack: list[Any] = [value]
     seen: set[int] = set()
@@ -155,9 +281,13 @@ def _may_be_formatted_amount(value: Any) -> bool:
         if isinstance(item, str):
             if any(ch.isnumeric() for ch in item):
                 return True
+            if _may_be_number_word_amount(item):
+                return True
         elif isinstance(item, (bytes, bytearray)):
             text = bytes(item).decode("utf-8", errors="ignore")
             if any(ch.isnumeric() for ch in text):
+                return True
+            if _may_be_number_word_amount(text):
                 return True
         elif isinstance(item, (Mapping, list, tuple, set, frozenset)):
             if id(item) in seen:
@@ -514,8 +644,9 @@ def _is_secondary_only_amount_key(name: str) -> bool:
     strong token, money-shaped weak token or currency suffix.
     Such a name is as often a text field (who/where) as money, so
     auto-detection counts it only when the value may be an amount
-    (numeric, or digit-bearing text such as ``"1,000,000"`` —
-    ``_may_be_formatted_amount``, #86); a strong name
+    (numeric, digit-bearing text such as ``"1,000,000"``, or a
+    spelled-out amount such as ``"ten lakh"`` —
+    ``_may_be_formatted_amount``, #86/#88); a strong name
     (``refund_amount="lots"``) still fails closed as unverifiable.
     """
     if not _is_amount_key(name):
@@ -794,14 +925,15 @@ def _amount_values(
 
     A field amount-like only via a weaker money noun
     (``refund_to`` / ``paid_by`` / ``deposit_account``) counts
-    only when its value may be an amount (#84 item 3, #86):
+    only when its value may be an amount (#84 item 3, #86/#88):
     those names are as often text (who/where) as money, and
     ``refund_to="card"`` beside a real amount must not read as an
     unverifiable amount and deny every ceiling — but
-    ``balance_due="1,000,000"`` is digit-bearing formatted money
-    and must not drop out of the candidate set either; it stays
-    unverifiable and fails closed. Explicitly named or declared
-    fields are unaffected — the operator pinned them.
+    ``balance_due="1,000,000"`` / ``"ten lakh"`` is formatted /
+    spelled-out money and must not drop out of the candidate
+    set either; it stays unverifiable and fails closed.
+    Explicitly named or declared fields are unaffected — the
+    operator pinned them.
 
     Strict mode (``unclassified_numeric="deny"``, #84 item 1):
     a numeric argument name detection cannot classify at all

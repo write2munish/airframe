@@ -52,7 +52,11 @@ async def test_pipeline_redact_mode_passes_with_redacted_text(sensor):
 #
 # Presidio auto-downloads a missing model; offline that surfaced
 # a raw network error. The sensor preflight-checks the model and
-# raises the hint without starting any download.
+# raises the hint without starting any download. Item 85b (#88):
+# the hint must lead with `python -m spacy download <model>` —
+# spaCy models are not on PyPI, so `pip install <model>` fails
+# on a PyPI index/proxy; offline hosts install the model wheel
+# from the spaCy GitHub release or an internal mirror.
 
 
 def test_missing_spacy_model_raises_install_hint(monkeypatch):
@@ -72,15 +76,27 @@ def test_missing_spacy_model_raises_install_hint(monkeypatch):
     with pytest.raises(ImportError) as excinfo:
         PresidioPIISensor()
     message = str(excinfo.value)
-    assert "pip install en_core_web_sm" in message
+    assert "python -m spacy download en_core_web_sm" in message
+    assert "pip install en_core_web_sm" not in message
+    assert "not on PyPI" in message
+    assert "model wheel" in message
+    assert "GitHub release" in message
+    assert "internal mirror" in message
     assert "airframe-harness[pii]" in message
     assert "connection" not in message
     assert download_attempted == []
 
 
 def test_custom_missing_model_hint_names_that_model():
-    with pytest.raises(ImportError, match="en_core_web_missing_xyz"):
+    with pytest.raises(ImportError) as excinfo:
         PresidioPIISensor(spacy_model="en_core_web_missing_xyz")
+    message = str(excinfo.value)
+    # Parameterised: the download command names the custom model.
+    assert (
+        "python -m spacy download en_core_web_missing_xyz"
+        in message
+    )
+    assert "pip install en_core_web_missing_xyz" not in message
 
 
 def test_model_load_network_error_becomes_install_hint(monkeypatch):
@@ -94,5 +110,9 @@ def test_model_load_network_error_becomes_install_hint(monkeypatch):
     monkeypatch.setattr(NlpEngineProvider, "create_engine", _boom)
     with pytest.raises(ImportError) as excinfo:
         PresidioPIISensor()
-    assert "pip install en_core_web_sm" in str(excinfo.value)
+    assert (
+        "python -m spacy download en_core_web_sm"
+        in str(excinfo.value)
+    )
+    assert "pip install en_core_web_sm" not in str(excinfo.value)
     assert isinstance(excinfo.value.__cause__, OSError)

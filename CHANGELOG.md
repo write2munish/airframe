@@ -31,7 +31,15 @@ All notable changes to Airframe are documented here. The format follows
   are digit-free too and executed the same way; a scale word
   (hundred/dozen/thousand/lakh/crore/million/…) now fails
   closed, while a bare cardinal (`payment_due="one day"`)
-  still passes (#88 item 86b).
+  still passes (#88 item 86b). Scale abbreviations
+  (`"ten bn"`/`"ten mn"`/`"ten mil"`/`"ten thou"`), currency
+  beside a cardinal (`"fifty USD"`, `"$fifty"`,
+  `"twenty quid"`) and words split by invisible format
+  characters (zero-width space, soft hyphen) fail closed
+  too, while a bare currency code (`"USD account"`) still
+  passes (#90 item 86c). Spelled-out detection is
+  best-effort; tools taking money as text should declare
+  `amount_arguments`.
 - `PresidioPIISensor` with a missing spaCy model surfaced
   Presidio's raw model-download network error instead of the
   install hint. Construction now preflight-checks the model

@@ -14,7 +14,9 @@
    unparseable values fail closed again, digit-free text passes.
    Item 86b (#88): spelled-out amounts (``"ten lakh"``) are
    digit-free too; a scale word fails closed, a bare cardinal
-   (``"one day"``) still passes.
+   (``"one day"``) still passes. Item 86c (#90): scale
+   abbreviations, currency beside a cardinal, and words split
+   by invisible format characters fail closed too.
 4. ``airframe info`` dropped ``[pii]``/``[langgraph]`` as rich
    markup and listed only LangGraph (pinned in test_cli.py).
 5. ``total_at_checkout`` / ``total_charged`` missed step-up
@@ -487,6 +489,99 @@ def test_number_word_nested_weaker_field_fails_closed() -> None:
     ],
 )
 def test_bare_cardinal_weaker_fields_still_pass(
+    name: str, value: Any
+) -> None:
+    gate = HumanApprovalGate()
+    decision = _approve_with_ceiling(
+        gate, {"amount": 5, name: value}, tool="settle")
+    assert decision.approved
+    assert not _step_up_gate().requires_approval(
+        "settle", {"amount": 5, name: value})
+
+
+# --- item 86c (#90): abbreviations, currency, invisible chars ---
+#
+# "ten bn" / "$fifty" / "fifty USD" / "twenty quid" ran under a
+# ceiling of 100, as did a scale word split by a zero-width
+# space or soft hyphen ("mil<ZWSP>lion"). Abbreviations and
+# quid count after a cardinal, currency codes/symbols beside
+# one, and invisible format characters are stripped from the
+# detection copy so split words rejoin. Bare abbreviations,
+# bare currency codes and split ordinary words still pass.
+# Both directions, ceiling and step-up, beside a small amount.
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("balance_due", "ten bn"),  # scale abbreviations
+        ("balance_due", "ten mn"),
+        ("balance_due", "ten mil"),
+        ("balance_due", "ten thou"),
+        ("balance_due", "TEN BN"),  # case
+        ("balance_due", "ten-bn"),  # hyphenated
+        ("balance_due", "tenbn"),  # concatenated
+        ("balance_due", "few mn"),  # quantifier + abbreviation
+        ("balance_due", "$fifty"),  # symbol + cardinal
+        ("balance_due", "$ fifty"),
+        ("balance_due", "fifty $"),
+        ("balance_due", "£twenty"),
+        ("balance_due", "€fifty"),
+        ("balance_due", "₹fifty"),
+        ("balance_due", "fifty USD"),  # cardinal + code
+        ("balance_due", "USD fifty"),  # code + cardinal
+        ("balance_due", "fifty INR"),
+        ("balance_due", "INR fifty"),
+        ("balance_due", "fiftyusd"),  # concatenated code
+        ("balance_due", "usdfifty"),
+        ("balance_due", "twenty quid"),  # cardinal + quid
+        ("balance_due", "a quid"),
+        ("balance_due", "mil\u200blion"),  # zero-width space
+        ("balance_due", "mil\u00adlion"),  # soft hyphen
+        ("balance_due", "mil\u200clion"),  # ZWNJ
+        ("balance_due", "mil\u2060lion"),  # word joiner
+        ("balance_due", "fif\u200bty USD"),  # split cardinal
+        ("balance_due", "$fif\u200bty"),
+        ("balance_due", "ten\u200bbn"),  # split pair rejoins
+        ("balance_due", "twenty\u00adquid"),
+        ("paid_by", "ten bn"),  # other weaker name
+        ("balance_due", ["fifty USD"]),  # hidden one level down
+        ("balance_due", {"x": "$fifty"}),
+        ("balance_due", b"twenty quid"),
+    ],
+)
+def test_abbrev_currency_invisible_weaker_fields_fail_closed(
+    name: str, value: Any
+) -> None:
+    gate = HumanApprovalGate()
+    with pytest.raises(Exception, match="verified"):
+        _approve_with_ceiling(
+            gate, {"amount": 5, name: value}, tool="settle")
+    assert _step_up_gate().requires_approval(
+        "settle", {"amount": 5, name: value})
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("deposit_account", "mil account"),  # abbreviation alone
+        ("deposit_account", "bn account"),
+        ("paid_by", "Thou"),  # thou alone
+        ("deposit_account", "USD account"),  # code alone
+        ("deposit_account", "a USD account"),  # article + code
+        ("deposit_account", "INR account"),
+        ("paid_by", "quid pro quo"),  # quid, no cardinal
+        ("refund_to", "$card"),  # symbol, no cardinal
+        ("paid_by", "$alice"),
+        ("balance_due", "fifty accounts"),  # cardinal, no unit
+        ("paid_by", "ali\u200bce"),  # split ordinary word
+        ("refund_to", "car\u00add"),
+        ("payment_due", "one\u200bday"),  # split bare cardinal
+        ("paid_by", "grand\u200bhotel"),
+        ("balance_due", b"USD account"),
+    ],
+)
+def test_bare_abbrev_currency_weaker_fields_still_pass(
     name: str, value: Any
 ) -> None:
     gate = HumanApprovalGate()

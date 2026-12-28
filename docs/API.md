@@ -169,13 +169,22 @@ its value may be an amount — numeric, digit-bearing text such
 as `"1,000,000"` / `"10 lakh"`, or a spelled-out amount such
 as `"ten lakh"` / `"one million dollars"` (a scale word —
 hundred, dozen, thousand, lakh, crore, million, … — alone or
-after a cardinal; `k`/`grand`/currency units only after a
-cardinal, as in `"ten k"` / `"ten dollars"`) — which stays
-unverifiable and fails closed, so `refund_to="card"` and a
-bare cardinal (`payment_due="one day"`) beside a real amount
-are not unverifiable amounts; explicitly
-named/declared fields and
-strong names (`refund_amount="lots"`) still fail closed.
+after a cardinal; `k`/`grand`/scale abbreviations
+`mn`/`bn`/`mil`/`thou`/`quid`/currency units only after a
+cardinal, as in `"ten bn"` / `"twenty quid"`; a currency
+code or symbol beside a cardinal, as in `"fifty USD"` /
+`"$fifty"`; invisible format characters such as a zero-width
+space or soft hyphen are stripped before matching, so a
+split word still counts) — which stays unverifiable and
+fails closed, so `refund_to="card"`, a bare cardinal
+(`payment_due="one day"`) and a bare currency code
+(`deposit_account="USD account"`) beside a real amount are
+not unverifiable amounts; explicitly named/declared fields
+and strong names (`refund_amount="lots"`) still fail closed.
+Spelled-out detection is best-effort: a tool that takes
+money as text must declare it with `amount_arguments` so
+the field binds regardless of wording, instead of relying
+on name/word detection.
 Minor units compare raw, auto-detected or explicitly named -
 set thresholds/ceilings in the units the tool actually sends
 (`ApprovalRule(..., "amount_cents", gt=500_000)` for 5,000.00).

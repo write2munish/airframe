@@ -127,18 +127,24 @@ def _is_numeric_looking(value: Any) -> bool:
 
 
 def _fold_number_word_text(text: str) -> str:
-    """NFKC + lowercase + strip combining marks, for word matching.
+    """NFKC + lowercase + strip marks/format chars, for matching.
 
     Fullwidth letters fold to ASCII; Devanagari vowel signs /
     virama (combining marks) are dropped so ``लाख`` and ``करोड़``
     tokenise as single words instead of splitting at the mark.
-    The Hindi word sets below are folded the same way, so both
-    sides meet in the folded form.
+    Invisible format characters (category Cf: zero-width space,
+    soft hyphen, ZWNJ/ZWJ, word joiner, bidi controls) are
+    dropped from this detection copy only (#90 item 86c), so a
+    word split by one (``mil<ZWSP>lion``) rejoins instead of
+    tokenising as two harmless halves; the caller's value is
+    never modified. The Hindi word sets below are folded the
+    same way, so both sides meet in the folded form.
     """
     folded = unicodedata.normalize("NFKC", text).lower()
     return "".join(
         ch for ch in folded
         if not unicodedata.category(ch).startswith("M")
+        and unicodedata.category(ch) != "Cf"
     )
 
 
@@ -197,38 +203,87 @@ _SCALE_WORDS = _folded_words({
     "सौ", "हज़ार", "हजार", "लाख", "करोड़",
 })
 # Units that read as an amount only after a cardinal-like word.
+# Includes the scale abbreviations and ``quid`` (#90 item 86c):
+# ``ten bn`` / ``ten mn`` / ``ten mil`` / ``ten thou`` /
+# ``twenty quid`` fail closed, while the bare words (``mil
+# account``, ``quid pro quo``) still pass.
 _UNIT_WORDS_AFTER_CARDINAL = _folded_words({
-    "k", "grand", "lac", "lacs",
+    "k", "grand", "lac", "lacs", "mn", "bn", "mil", "thou",
+    "quid",
     "dollar", "dollars", "rupee", "rupees", "euro", "euros",
     "pound", "pounds", "yen", "cent", "cents", "paisa",
     "paise", "buck", "bucks", "percent", "percentage",
     "रुपया", "रुपये", "रुपए",
 })
+# Currency codes read as an amount only beside an actual
+# cardinal (#90 item 86c): ``fifty USD`` / ``USD fifty`` fail
+# closed, while ``USD account`` / ``a USD account`` pass.
+# Codes that are ordinary English words (TRY, COP, PEN, ALL)
+# are left out. Symbols work the same way: ``$fifty`` /
+# ``fifty $`` fail closed, ``$alice`` passes.
+_CURRENCY_CODES = frozenset({
+    "usd", "eur", "gbp", "inr", "jpy", "cny", "aud", "cad",
+    "chf", "nzd", "hkd", "sgd", "aed", "sar", "qar", "kwd",
+    "zar", "brl", "mxn", "krw", "thb", "idr", "myr", "php",
+    "vnd", "pkr", "bdt", "lkr", "npr", "mmk", "rs",
+})
+_CURRENCY_SYMBOLS = "$£€₹¥¢"
 # Concatenated spellings with no separator: ``tenlakh``,
-# ``fivehundred``, ``tendollars``, ``milliondollars``.
+# ``fivehundred``, ``tendollars``, ``milliondollars``, and
+# cardinal+currency-code either way round (``fiftyusd``,
+# ``usdfifty``).
 _CONCATENATED_NUMBER_WORDS = frozenset(
     head + tail
     for head in _CARDINAL_WORDS | _SCALE_WORDS
     for tail in _SCALE_WORDS | _UNIT_WORDS_AFTER_CARDINAL
+) | frozenset(
+    form
+    for cardinal in _CARDINAL_WORDS
+    if cardinal.isascii()
+    for code in _CURRENCY_CODES
+    for form in (cardinal + code, code + cardinal)
 )
 
 
 def _may_be_number_word_amount(text: str) -> bool:
-    """True when text spells out an amount (#88 item 86b).
+    """True when text spells out an amount (#88 item 86b, #90 86c).
 
     ``"ten lakh"`` / ``"one million dollars"`` / ``"a hundred"``
-    / ``"two dozen"`` / ``"ten k"`` / ``"ten dollars"``: True.
-    ``"card"`` / ``"alice"`` / ``"tomorrow"`` / a bare cardinal
-    (``"one"``, ``"one day"``, ``"two accounts"``): False.
+    / ``"two dozen"`` / ``"ten k"`` / ``"ten dollars"`` /
+    ``"ten bn"`` / ``"twenty quid"`` / ``"fifty USD"`` /
+    ``"$fifty"``: True. ``"card"`` / ``"alice"`` /
+    ``"tomorrow"`` / a bare cardinal (``"one"``, ``"one day"``,
+    ``"two accounts"``) / a bare currency code (``"USD
+    account"``): False. Invisible format characters are
+    stripped before matching, so ``"mil<ZWSP>lion"`` is True.
     """
-    tokens = re.findall(
-        r"[^\W\d_]+", _fold_number_word_text(text)
-    )
+    folded = _fold_number_word_text(text)
+    matches = list(re.finditer(r"[^\W\d_]+", folded))
+    tokens = [match.group() for match in matches]
     for i, token in enumerate(tokens):
         if token in _SCALE_WORDS:
             return True
         if token in _CONCATENATED_NUMBER_WORDS:
             return True
+        if token in _CURRENCY_CODES and any(
+            neighbour in _CARDINAL_WORDS
+            for neighbour in (
+                tokens[i - 1] if i else "",
+                tokens[i + 1] if i + 1 < len(tokens) else "",
+            )
+        ):
+            return True
+        if token in _CARDINAL_WORDS:
+            # Currency symbol hugging the cardinal, either side
+            # (``$fifty``, ``fifty $``); a symbol elsewhere in
+            # the text does not count.
+            before = folded[:matches[i].start()].rstrip()
+            after = folded[matches[i].end():].lstrip()
+            if (
+                (before and before[-1] in _CURRENCY_SYMBOLS)
+                or (after and after[0] in _CURRENCY_SYMBOLS)
+            ):
+                return True
         if token not in _CARDINAL_LIKE_WORDS:
             continue
         following = tokens[i + 1:i + 3]
@@ -267,7 +322,14 @@ def _may_be_formatted_amount(value: Any) -> bool:
     amounts are the same hole without digits (#88 item 86b):
     ``"ten lakh"`` / ``"one million dollars"`` fail closed via
     ``_may_be_number_word_amount``, while a bare cardinal
-    (``"one day"``) still passes. Containers are searched
+    (``"one day"``) still passes; scale abbreviations
+    (``"ten bn"``), currency beside a cardinal (``"fifty
+    USD"``, ``"$fifty"``, ``"twenty quid"``) and words split
+    by invisible format characters (``"mil<ZWSP>lion"``) fail
+    closed too (#90 item 86c). Spelled-out detection is
+    best-effort; a tool taking money as text should declare
+    ``amount_arguments`` so the field binds regardless of
+    wording. Containers are searched
     (cycle-guarded) so ``balance_due=["1,000,000"]`` — or
     ``["ten lakh"]`` — cannot hide the string one level down.
     """

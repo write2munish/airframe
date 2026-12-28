@@ -934,6 +934,8 @@ class Harness:
                 )
         audit_preflight_done = self.tracer is not None
         reservation = None
+        over_ceiling_decision: ApprovalDecision | None = None
+        extra_approval_attrs: dict[str, Any] = {}
         if self.budget is not None and self.estimated_cost_usd > 0:
             try:
                 reservation = self.budget.reserve(
@@ -941,39 +943,119 @@ class Harness:
                     label=f"tool {name}",
                 )
             except BudgetExceededError as err:
-                tracer = self.runner.tracer
-                if tracer is not None:
+                gate = self.runner.approval_gate
+                if (
+                    gate.approval_store is not None
+                    and self.runner.approval_callback is not None
+                ):
                     try:
-                        with tracer.start_span(
-                            f"tool:{name}", kind="tool",
-                            attributes={"tool": name},
-                        ) as span:
-                            span.set_attribute("decision", "DENY")
-                            span.set_attribute("reason", str(err))
-                            span.set_attribute(
-                                "reason_code",
-                                DenialReason.BUDGET_EXCEEDED.value,
-                            )
-                    except Exception as audit_err:
-                        if self.audit_policy != "best_effort":
-                            raise AuditWriteError(
-                                "audit trace write failed for tool "
-                                f"'{name}': {type(audit_err).__name__}: "
-                                f"{audit_err}"
-                            ) from audit_err
-                        logger.warning(
-                            "audit trace write failed for tool '%s' "
-                            "(%s: %s); continuing "
-                            "(audit_policy='best_effort')",
-                            name, type(audit_err).__name__, audit_err,
+                        # Over-ceiling approval (#52): ask for a single-use,
+                        # call-bound one-call exception. The budget ceiling
+                        # itself NEVER moves.
+                        req = gate.build_request(name, arguments)
+                        exc_decision = gate.request_approval(
+                            req,
+                            self.runner.approval_callback,
+                            tool_name=name,
+                            arguments=arguments,
                         )
-                raise GovernanceDenied(
-                    str(err),
-                    kind=DenialReason.BUDGET_EXCEEDED,
-                    tool=name,
-                    arguments=arguments,
-                    trace_id=self.tracer.trace_id if self.tracer else None,
-                ) from err
+                        is_over_ceiling = exc_decision.allow_over_ceiling or bool(
+                            exc_decision.approval_token is not None
+                            and exc_decision.approval_token.over_ceiling_exception
+                        )
+                        if not is_over_ceiling:
+                            raise ApprovalRejectedError(
+                                "Over-ceiling call requires explicit "
+                                "allow_over_ceiling=True exception; "
+                                "ceiling was not raised",
+                                decision=exc_decision,
+                                reason_code=DenialReason.BUDGET_EXCEEDED,
+                                tool=name,
+                                arguments=arguments,
+                            )
+                        over_ceiling_decision = exc_decision
+                        extra_approval_attrs = exc_decision.trace_attributes()
+                        extra_approval_attrs["approval.over_ceiling_exception"] = True
+                    except ApprovalRejectedError as approval_err:
+                        tracer = self.runner.tracer
+                        if tracer is not None:
+                            try:
+                                with tracer.start_span(
+                                    f"tool:{name}", kind="tool",
+                                    attributes={"tool": name},
+                                ) as span:
+                                    span.set_attribute("decision", "DENY")
+                                    span.set_attribute("reason", str(approval_err))
+                                    span.set_attribute(
+                                        "reason_code",
+                                        approval_err.reason_code.value,
+                                    )
+                                    if approval_err.decision is not None:
+                                        for k, v in (
+                                            approval_err.decision.trace_attributes().items()
+                                        ):
+                                            span.set_attribute(k, v)
+                            except Exception as audit_err:
+                                if self.audit_policy != "best_effort":
+                                    raise AuditWriteError(
+                                        "audit trace write failed for tool "
+                                        f"'{name}': {type(audit_err).__name__}: "
+                                        f"{audit_err}"
+                                    ) from audit_err
+                        raise GovernanceDenied(
+                            str(approval_err),
+                            kind=approval_err.reason_code,
+                            tool=name,
+                            arguments=arguments,
+                            trace_id=self.tracer.trace_id if self.tracer else None,
+                        ) from approval_err
+                if over_ceiling_decision is None:
+                    tracer = self.runner.tracer
+                    if tracer is not None:
+                        try:
+                            with tracer.start_span(
+                                f"tool:{name}", kind="tool",
+                                attributes={"tool": name},
+                            ) as span:
+                                span.set_attribute("decision", "DENY")
+                                span.set_attribute("reason", str(err))
+                                span.set_attribute(
+                                    "reason_code",
+                                    DenialReason.BUDGET_EXCEEDED.value,
+                                )
+                        except Exception as audit_err:
+                            if self.audit_policy != "best_effort":
+                                raise AuditWriteError(
+                                    "audit trace write failed for tool "
+                                    f"'{name}': {type(audit_err).__name__}: "
+                                    f"{audit_err}"
+                                ) from audit_err
+                            logger.warning(
+                                "audit trace write failed for tool '%s' "
+                                "(%s: %s); continuing "
+                                "(audit_policy='best_effort')",
+                                name, type(audit_err).__name__, audit_err,
+                            )
+                    raise GovernanceDenied(
+                        str(err),
+                        kind=DenialReason.BUDGET_EXCEEDED,
+                        tool=name,
+                        arguments=arguments,
+                        trace_id=self.tracer.trace_id if self.tracer else None,
+                    ) from err
+
+        def _record_token_outcome(
+            state: Literal["succeeded", "failed_no_effect", "unknown"],
+            detail: str | None = None,
+        ) -> None:
+            store = self.runner.approval_gate.approval_store
+            token = (
+                over_ceiling_decision.approval_token
+                if over_ceiling_decision is not None
+                else None
+            )
+            if store is not None and token is not None:
+                store.record_outcome(token.token_id, state, detail=detail)
 
         def renew_reservation() -> None:
             # Approval may outlive the hold's TTL; re-validate (or
@@ -990,12 +1072,20 @@ class Harness:
                 name, arguments, pre_execute_callback=renew_reservation,
                 _audit_preflight_done=audit_preflight_done,
                 _audit_unavailable=audit_unavailable,
+                _extra_approval_attrs=extra_approval_attrs or None,
             )
         except AuditWriteError as err:
             # Execution completed but its audit record failed to
             # write: the spend happened, so the commit stands —
             # refunding would un-spend real money (#61). Surface
             # the audit failure either way.
+            if err.result is not None and err.result.executed:
+                if err.result.success:
+                    _record_token_outcome("succeeded")
+                elif getattr(err.result, "no_side_effect", False):
+                    _record_token_outcome("failed_no_effect")
+                else:
+                    _record_token_outcome("unknown", detail="execution_error")
             self._settle_reservation(
                 reservation,
                 executed=bool(
@@ -1054,6 +1144,10 @@ class Harness:
                 # Executed failure that tripped the breaker: unknown
                 # outcome, book the estimated spend like any other
                 # executed failure.
+                _record_token_outcome(
+                    "failed_no_effect" if err.no_side_effect else "unknown",
+                    detail="stall_detected",
+                )
                 self._settle_reservation(
                     reservation, executed=True, success=False,
                     no_side_effect=err.no_side_effect,
@@ -1065,6 +1159,7 @@ class Harness:
                 # Cancelled mid-execution, outcome unknown: book
                 # the estimated spend rather than refunding money
                 # that may already have moved (fail closed).
+                _record_token_outcome("unknown", detail=type(err).__name__)
                 self._settle_reservation(
                     reservation, executed=True, success=True
                 )
@@ -1072,6 +1167,11 @@ class Harness:
                 self.budget.refund(reservation)
             raise
         if not result.success:
+            if result.executed:
+                _record_token_outcome(
+                    "failed_no_effect" if result.no_side_effect else "unknown",
+                    detail=result.reason_code.value if result.reason_code else None,
+                )
             self._settle_reservation(
                 reservation, executed=result.executed, success=False,
                 no_side_effect=result.no_side_effect,
@@ -1088,14 +1188,19 @@ class Harness:
                 # return it unchanged (reviewer item 83).
                 output=result.output,
             )
+        _record_token_outcome("succeeded")
         self._settle_reservation(
-            reservation, executed=True, success=True
+            reservation,
+            executed=True,
+            success=True,
+            over_ceiling=over_ceiling_decision is not None,
         )
         return result.output
 
     def _settle_reservation(
         self, reservation: Any, *, executed: bool, success: bool,
         no_side_effect: bool = False,
+        over_ceiling: bool = False,
     ) -> None:
         """Reconcile/refund without ever losing the call's outcome.
 
@@ -1105,7 +1210,20 @@ class Harness:
         are committed by the tracker, the breach is logged, and
         the next reserve denies.
         """
-        if self.budget is None or reservation is None:
+        if self.budget is None:
+            return
+        if reservation is None:
+            if over_ceiling and executed and not no_side_effect:
+                try:
+                    self.budget.record_usage(
+                        0, 0, cost_usd=self.estimated_cost_usd
+                    )
+                except BudgetExceededError:
+                    pass
+                logger.warning(
+                    "over-ceiling call-bound exception executed; spend "
+                    "recorded without raising budget ceiling"
+                )
             return
         # Executed = unknown outcome on failure: book the estimate
         # rather than refunding spend that may have happened

@@ -18,6 +18,13 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Any, Callable, Iterable, Literal, cast
 
+from airframe.governance.call_bound import (
+    CallBoundApprovalStore,
+    CallBoundApprovalToken,
+    PayloadResolver,
+    canonical_call_payload,
+    compute_call_hash,
+)
 from airframe.governance.errors import (
     ApprovalRejectedError,
     ApprovalRequest,
@@ -1419,12 +1426,34 @@ class ApprovalDecision:
     # Set by the gate (not the callback) when an auth-method allowlist
     # applies to this call, so the trace records required vs presented.
     required_auth_methods: tuple[str, ...] | None = None
+    # Call-bound approval (#52): explicit one-call over-ceiling exception
+    # (never raises BudgetTracker.max_cost_usd) and optional single-use token.
+    allow_over_ceiling: bool = False
+    approval_token: CallBoundApprovalToken | None = None
+    consumed: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.approved, bool):
             raise ValueError(
                 "ApprovalDecision.approved must be a bool, "
                 f"got {type(self.approved).__name__}"
+            )
+        if not isinstance(self.allow_over_ceiling, bool):
+            raise ValueError(
+                "ApprovalDecision.allow_over_ceiling must be a bool, "
+                f"got {type(self.allow_over_ceiling).__name__}"
+            )
+        if self.approval_token is not None and not isinstance(
+            self.approval_token, CallBoundApprovalToken
+        ):
+            raise ValueError(
+                "ApprovalDecision.approval_token must be a "
+                f"CallBoundApprovalToken or None, got {type(self.approval_token).__name__}"
+            )
+        if not isinstance(self.consumed, bool):
+            raise ValueError(
+                "ApprovalDecision.consumed must be a bool, "
+                f"got {type(self.consumed).__name__}"
             )
         _optional_str(self.approver, "ApprovalDecision.approver")
         _optional_str(self.auth_method, "ApprovalDecision.auth_method")
@@ -1480,6 +1509,10 @@ class ApprovalDecision:
                 attrs["approval.delegation_expires_at"] = expires
             if delegation.granted_by is not None:
                 attrs["approval.delegation_granted_by"] = delegation.granted_by
+        if self.approval_token is not None:
+            attrs.update(self.approval_token.trace_attributes(consumed=self.consumed))
+        elif self.allow_over_ceiling:
+            attrs["approval.over_ceiling_exception"] = True
         return attrs
 
 
@@ -1549,6 +1582,10 @@ class HumanApprovalGate:
         auth_method_amount_argument: str | None = None,
         amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
         unclassified_numeric: UnclassifiedNumericPolicy = "warn",
+        approval_store: CallBoundApprovalStore | None = None,
+        payload_resolver: PayloadResolver | None = None,
+        policy_version: str | None = None,
+        approval_token_ttl_seconds: float | None = None,
         _clock: Callable[[], float] = time.time,
     ) -> None:
         # Strict configured numbers (#70): bool/str/non-finite raise
@@ -1590,6 +1627,28 @@ class HumanApprovalGate:
                 "auth_method_amount_argument must be a non-empty "
                 "string or None"
             )
+        if approval_store is not None and not isinstance(
+            approval_store, CallBoundApprovalStore
+        ):
+            raise ValueError(
+                "approval_store must be a CallBoundApprovalStore or None"
+            )
+        if payload_resolver is not None and not callable(payload_resolver):
+            raise ValueError("payload_resolver must be callable or None")
+        if policy_version is not None and (
+            not isinstance(policy_version, str) or not policy_version.strip()
+        ):
+            raise ValueError("policy_version must be a non-empty string or None")
+        normalised_token_ttl: float | None = (
+            None
+            if approval_token_ttl_seconds is None
+            else _strict_number(
+                approval_token_ttl_seconds,
+                "approval_token_ttl_seconds",
+                minimum=0.0,
+                exclusive_minimum=True,
+            )
+        )
         if not callable(_clock):
             raise ValueError("_clock must be callable")
         if sensitive_patterns is None:
@@ -1636,8 +1695,38 @@ class HumanApprovalGate:
         self._unclassified_numeric = validate_unclassified_numeric(
             unclassified_numeric
         )
+        self.approval_store = approval_store
+        self.payload_resolver = payload_resolver
+        self.policy_version = policy_version
+        self.approval_token_ttl_seconds = normalised_token_ttl
         self._undeclared_amount_warned: set[tuple[str, str]] = set()
         self._clock = _clock
+
+    def build_request(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        untrusted_rationale: str | None = None,
+    ) -> ApprovalRequest:
+        """Build a WYSIWYS ``ApprovalRequest`` from the single canonical payload (#52)."""
+        canon = canonical_call_payload(
+            tool_name,
+            arguments,
+            resolver=self.payload_resolver,
+            policy_version=self.policy_version,
+        )
+        call_hash = compute_call_hash(
+            tool_name, arguments, _canonical_payload=canon
+        )
+        return ApprovalRequest(
+            tool_name,
+            arguments,
+            canonical_payload=canon,
+            call_hash=call_hash,
+            policy_version=self.policy_version,
+            untrusted_rationale=untrusted_rationale,
+        )
 
     @property
     def unclassified_numeric(self) -> UnclassifiedNumericPolicy:
@@ -1934,7 +2023,7 @@ class HumanApprovalGate:
         request = (
             action_description
             if isinstance(action_description, ApprovalRequest)
-            else ApprovalRequest(
+            else self.build_request(
                 tool_name or action_description.strip(), arguments or {}
             )
         )
@@ -2009,6 +2098,45 @@ class HumanApprovalGate:
                 arguments=arguments,
             )
         self._validate_decision(decision, tool_name, arguments or {}, scan)
+        effective_tool = tool_name or request.tool
+        effective_args = arguments if arguments is not None else request.arguments
+        if decision.approval_token is not None:
+            if self.approval_store is None:
+                raise ApprovalRejectedError(
+                    "Approval token supplied but gate has no approval_store "
+                    "configured to verify single-use consumption; denying fail-closed",
+                    decision=decision,
+                    reason_code=DenialReason.INVALID_APPROVAL,
+                    tool=tool_name,
+                    arguments=arguments,
+                )
+            consumed_token = self.approval_store.consume(
+                decision.approval_token,
+                tool_name=effective_tool,
+                arguments=effective_args,
+                resolver=self.payload_resolver,
+                current_policy_version=self.policy_version,
+            )
+            decision = replace(decision, approval_token=consumed_token, consumed=True)
+        elif self.approval_store is not None:
+            issued = self.approval_store.issue(
+                effective_tool,
+                effective_args,
+                approver=decision.approver,
+                auth_method=decision.auth_method,
+                ttl_seconds=self.approval_token_ttl_seconds,
+                resolver=self.payload_resolver,
+                policy_version=self.policy_version,
+                over_ceiling_exception=decision.allow_over_ceiling,
+            )
+            consumed_token = self.approval_store.consume(
+                issued,
+                tool_name=effective_tool,
+                arguments=effective_args,
+                resolver=self.payload_resolver,
+                current_policy_version=self.policy_version,
+            )
+            decision = replace(decision, approval_token=consumed_token, consumed=True)
         return decision
 
     async def _request_approval_async(
@@ -2027,7 +2155,7 @@ class HumanApprovalGate:
         request = (
             action_description
             if isinstance(action_description, ApprovalRequest)
-            else ApprovalRequest(
+            else self.build_request(
                 tool_name or action_description.strip(), arguments or {}
             )
         )

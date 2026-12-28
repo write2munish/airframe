@@ -366,6 +366,10 @@ class DenialReason(str, Enum):
     NOT_ALLOWLISTED = "not_allowlisted"
     APPROVAL_REJECTED = "approval_rejected"
     APPROVAL_REQUIRED = "approval_required"
+    APPROVAL_EXPIRED = "approval_expired"
+    APPROVAL_REUSED = "approval_reused"
+    APPROVAL_HASH_MISMATCH = "approval_hash_mismatch"
+    POLICY_VERSION_MISMATCH = "policy_version_mismatch"
     BUDGET_EXCEEDED = "budget_exceeded"
     STALE_AUTH = "stale_auth"
     EXPIRED_DELEGATION = "expired_delegation"
@@ -406,20 +410,44 @@ class ApprovalRequest(str):
 
     A ``str`` subclass rendering as ``"tool {json arguments}"`` so
     existing callbacks that treat the argument as text keep working,
-    while new callbacks read ``.tool`` / ``.arguments`` directly —
-    no JSON parsing out of a display string.
+    while new callbacks read ``.tool`` / ``.arguments`` /
+    ``.canonical_payload`` / ``.call_hash`` directly.
+
+    WYSIWYS (#52): when the gate supplies ``canonical_payload`` and
+    ``call_hash``, host UIs should render strictly from
+    ``canonical_payload`` (single canonicalization path with the token
+    hash). Any model-provided explanation lives on the separate
+    ``untrusted_rationale`` attribute and is never hashed into the token.
     """
 
     tool: str
     arguments: dict[str, Any]
+    canonical_payload: dict[str, Any] | None
+    call_hash: str | None
+    policy_version: str | None
+    untrusted_rationale: str | None
 
     def __new__(
-        cls, tool: str, arguments: dict[str, Any] | None = None
+        cls,
+        tool: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        canonical_payload: dict[str, Any] | None = None,
+        call_hash: str | None = None,
+        policy_version: str | None = None,
+        untrusted_rationale: str | None = None,
     ) -> "ApprovalRequest":
         args = _copy_arguments(arguments)
-        obj = super().__new__(cls, f"{tool} {safe_json_dumps(args)}")
+        canon = _copy_arguments(canonical_payload) if canonical_payload is not None else None
+        display_args = canon.get("arguments", args) if canon is not None else args
+        rendered = f"{tool} {safe_json_dumps(display_args)}"
+        obj = super().__new__(cls, rendered)
         obj.tool = tool
         obj.arguments = args
+        obj.canonical_payload = canon
+        obj.call_hash = call_hash
+        obj.policy_version = policy_version
+        obj.untrusted_rationale = untrusted_rationale
         return obj
 
     @property
@@ -429,15 +457,27 @@ class ApprovalRequest(str):
     # copy/deepcopy/pickle: the str-subclass default reduce calls
     # __new__(cls, <rendered text>) and corrupts the string value
     # (appends " {}"); reconstruct from (tool, arguments) instead.
-    def __reduce__(self) -> tuple[Any, tuple[str, dict[str, Any]]]:
+    def __reduce__(self) -> tuple[Any, ...]:
         return (ApprovalRequest, (self.tool, copy.deepcopy(self.arguments)))
 
     def __copy__(self) -> "ApprovalRequest":
-        return ApprovalRequest(self.tool, copy.deepcopy(self.arguments))
+        return ApprovalRequest(
+            self.tool,
+            copy.deepcopy(self.arguments),
+            canonical_payload=copy.deepcopy(self.canonical_payload),
+            call_hash=self.call_hash,
+            policy_version=self.policy_version,
+            untrusted_rationale=self.untrusted_rationale,
+        )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "ApprovalRequest":
         return ApprovalRequest(
-            self.tool, copy.deepcopy(self.arguments, memo)
+            self.tool,
+            copy.deepcopy(self.arguments, memo),
+            canonical_payload=copy.deepcopy(self.canonical_payload, memo),
+            call_hash=self.call_hash,
+            policy_version=self.policy_version,
+            untrusted_rationale=self.untrusted_rationale,
         )
 
 

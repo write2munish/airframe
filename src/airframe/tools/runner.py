@@ -191,6 +191,7 @@ class ToolRunner:
         pre_execute_callback: Callable[[], None] | None = None,
         _audit_preflight_done: bool = False,
         _audit_unavailable: bool = False,
+        _extra_approval_attrs: dict[str, Any] | None = None,
     ) -> ToolExecutionResult:
         """Validate, govern, and execute a registered tool.
 
@@ -228,7 +229,7 @@ class ToolRunner:
             return await self._execute(
                 tool_name, arguments, allowed_tools, pre_execute_callback
             )
-        approval_attrs: dict[str, Any] = {}
+        approval_attrs: dict[str, Any] = dict(_extra_approval_attrs or {})
         span_ctx = self.tracer.start_span(
             f"tool:{tool_name}", kind="tool", attributes={"tool": tool_name}
         )
@@ -445,7 +446,7 @@ class ToolRunner:
             # Built only when approval is actually required: it
             # deep-copies and JSON-renders the arguments, a
             # per-call cost on every governed call (#70).
-            request = ApprovalRequest(tool_name, call_kwargs)
+            request = self.approval_gate.build_request(tool_name, call_kwargs)
             if self.approval_callback is None:
                 raise ApprovalRejectedError(
                     f"Operation '{tool_name}' requires interactive human approval, "

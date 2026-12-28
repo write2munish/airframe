@@ -549,3 +549,39 @@ negative cache and the rate limit, and refreshes immediately.
 LRU registration, so real tools are not denied.
 
 Example: [`examples/mcp_governance.py`](../examples/mcp_governance.py).
+
+## Call-bound approval (#52)
+
+`CallBoundApprovalStore` and `CallBoundApprovalToken` bind a human approval to
+one exact canonical call: SHA-256 of `{tool, resolved arguments, policy_version}`.
+Tokens are single-use and expire after a short TTL (`default_ttl_seconds=300`).
+
+- **WYSIWYS (single canonicalization path):** `gate.build_request(tool, args)`
+  computes `canonical_payload` and `call_hash` together so host UIs display
+  exactly the fields that are hashed. Any model-generated explanation goes in
+  the separate `untrusted_rationale` attribute and is never hashed.
+- **Destination resolution:** pass `payload_resolver=fn` to `HumanApprovalGate`
+  (and `resolver=fn` to `store.issue(...)`) so indirect pointers such as
+  `payee="vendor_102"` resolve to account/currency fields *before* display and
+  hashing.
+- **Policy-version binding:** pass `policy_version="..."` to `HumanApprovalGate`
+  and `store.issue(...)`. If the policy moves before execution, consumption
+  fails closed with `DenialReason.POLICY_VERSION_MISMATCH`.
+- **Over-ceiling one-call exceptions:** when `BudgetTracker.reserve()` raises
+  `BudgetExceededError` and `approval_store` + `approval_callback` are set,
+  returning `ApprovalDecision(approved=True, allow_over_ceiling=True)`
+  authorises *that single bound call* without raising `max_cost_usd`. Spend is
+  still booked via `record_usage()`, and the trace records
+  `approval.token_id`, `approval.call_hash`, `approval.expires_at`,
+  `approval.consumed=True`, `approval.policy_version`, and
+  `approval.over_ceiling_exception=True`.
+- **Unknown-outcome separation:** approval consumption and execution outcome
+  are tracked separately (`"pending"`, `"succeeded"`, `"failed_no_effect"`,
+  `"unknown"`). A timeout parks the token in `"unknown"` and refuses issuing a
+  second approval for the same `idempotency_key` until reconciled upstream.
+
+**Approval-fatigue trade-off:** requiring a fresh approval for every single-field
+change prevents silent substitution, but it increases reviewer volume if set
+too low. Use `ApprovalRule` amount thresholds (and velocity/structuring checks,
+tracked in #49) to reserve call-bound human approvals for high-impact or
+anomalous calls rather than routine low-value traffic.

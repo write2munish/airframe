@@ -13,6 +13,14 @@ from airframe.governance.budget import (
     BudgetTracker,
     StallDetector,
 )
+from airframe.governance.call_bound import (
+    ApprovalOutcome,
+    CallBoundApprovalStore,
+    CallBoundApprovalToken,
+    OutcomeState,
+    canonical_call_payload,
+    compute_call_hash,
+)
 from airframe.governance.errors import (
     ALLOW_ALL_TOOLS,
     ApprovalRejectedError,
@@ -30,6 +38,7 @@ from airframe.governance.errors import (
 __all__ = [
     "ALLOW_ALL_TOOLS",
     "ApprovalDecision",
+    "ApprovalOutcome",
     "ApprovalRejectedError",
     "ApprovalRequest",
     "ApprovalRule",
@@ -39,13 +48,18 @@ __all__ = [
     "BudgetExceededError",
     "BudgetReservation",
     "BudgetTracker",
+    "CallBoundApprovalStore",
+    "CallBoundApprovalToken",
     "Delegation",
     "DenialReason",
     "GovernanceDenied",
     "GovernanceError",
     "NoSideEffectError",
+    "OutcomeState",
     "HumanApprovalGate",
     "UnclassifiedNumericPolicy",
     "StallDetectedError",
     "StallDetector",
+    "canonical_call_payload",
+    "compute_call_hash",
 ]

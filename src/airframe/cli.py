@@ -187,16 +187,37 @@ def report(
 @app.command()
 def check(
     path: str = typer.Argument(..., help="Policy file (.yaml, .yml, or .json) to validate."),
+    allow_warnings: bool = typer.Option(
+        False,
+        "--allow-warnings",
+        help="Exit 0 even if policy warnings (e.g. rule tool not in allowed_tools) are emitted.",
+    ),
 ) -> None:
     """Validate a policy.yaml / policy.json file without executing any tools."""
+    import warnings
+
     from airframe.policy import build_harness_from_policy, load_policy
 
     try:
         config = load_policy(path)
-        build_harness_from_policy(config, trace=False)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            build_harness_from_policy(config, trace=False)
     except Exception as err:
         console.print(f"[red]Invalid policy:[/red] {markup_escape(str(err))}")
         raise typer.Exit(code=1) from err
+    policy_warnings = [
+        str(w.message) for w in caught if issubclass(w.category, UserWarning)
+    ]
+    if policy_warnings:
+        for msg in policy_warnings:
+            console.print(f"[yellow]Policy warning:[/yellow] {markup_escape(msg)}")
+        if not allow_warnings:
+            console.print(
+                "[red]Invalid policy:[/red] warning(s) found "
+                "(fix them or pass --allow-warnings)."
+            )
+            raise typer.Exit(code=1)
     allowed = (
         "ALLOW_ALL_TOOLS"
         if config.allowed_tools == "ALLOW_ALL_TOOLS"

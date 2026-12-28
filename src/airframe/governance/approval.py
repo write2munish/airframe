@@ -114,11 +114,62 @@ def _is_numeric_looking(value: Any) -> bool:
     containers and ordinary text (``"card"``, ``"tomorrow"``) do
     not — that distinction is what lets a text field whose name
     merely contains a weaker money word (``refund_to="card"``)
-    stop reading as an unverifiable amount (#84 item 3).
+    stop reading as an unverifiable amount (#84 item 3). A
+    digit-bearing string that does not parse (``"1,000,000"``) is
+    not numeric-looking either; ``_may_be_formatted_amount``
+    covers that case (#86).
     """
     return _coerce_amount(value) is not None or _is_nonfinite_number(
         value
     )
+
+
+def _may_be_formatted_amount(value: Any) -> bool:
+    """True when a weaker-money-word field may carry an amount (#86).
+
+    #84 item 3 counted such a field (``balance_due`` /
+    ``refund_to``) only when the value parsed as a number, so
+    ``refund_to="card"`` stopped denying ceilings. That dropped
+    formatted money strings whole: ``balance_due="1,000,000"``,
+    ``"$10,000,000"`` and ``"10 lakh"`` executed under a ceiling
+    of 100 — a regression on main, since released 0.5.0 denied
+    them as unverifiable. The line is digits, not parseability:
+    text with no numeric character at all (``"card"``,
+    ``"alice"``, ``"tomorrow"``) is who/where/when, not money;
+    anything bearing a numeric character that does not parse
+    (``"1,000,000"``, ``"ACC-123"``) stays unverifiable and
+    fails closed. ``str.isnumeric`` rather than ``isdigit`` so
+    unicode forms count too (Devanagari/Arabic-Indic/fullwidth
+    digits — the plain forms parse via ``Decimal`` anyway —
+    superscripts, Roman numerals, CJK numerals). Containers are
+    searched (cycle-guarded) so ``balance_due=["1,000,000"]``
+    cannot hide the string one level down.
+    """
+    stack: list[Any] = [value]
+    seen: set[int] = set()
+    seen_refs: list[Any] = []  # keep containers alive; see scan
+    while stack:
+        item = stack.pop()
+        if _is_numeric_looking(item):
+            return True
+        if isinstance(item, str):
+            if any(ch.isnumeric() for ch in item):
+                return True
+        elif isinstance(item, (bytes, bytearray)):
+            text = bytes(item).decode("utf-8", errors="ignore")
+            if any(ch.isnumeric() for ch in text):
+                return True
+        elif isinstance(item, (Mapping, list, tuple, set, frozenset)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            seen_refs.append(item)
+            if isinstance(item, Mapping):
+                stack.extend(item.keys())
+                stack.extend(item.values())
+            else:
+                stack.extend(item)
+    return False
 
 
 def _normalise_auth_methods(
@@ -462,9 +513,10 @@ def _is_secondary_only_amount_key(name: str) -> bool:
     ``payment_due`` bind through a secondary token alone, with no
     strong token, money-shaped weak token or currency suffix.
     Such a name is as often a text field (who/where) as money, so
-    auto-detection counts it only when the value actually looks
-    numeric; a strong name (``refund_amount="lots"``) still fails
-    closed as unverifiable.
+    auto-detection counts it only when the value may be an amount
+    (numeric, or digit-bearing text such as ``"1,000,000"`` —
+    ``_may_be_formatted_amount``, #86); a strong name
+    (``refund_amount="lots"``) still fails closed as unverifiable.
     """
     if not _is_amount_key(name):
         return False
@@ -742,11 +794,14 @@ def _amount_values(
 
     A field amount-like only via a weaker money noun
     (``refund_to`` / ``paid_by`` / ``deposit_account``) counts
-    only when its value looks numeric (#84 item 3): those names
-    are as often text (who/where) as money, and
+    only when its value may be an amount (#84 item 3, #86):
+    those names are as often text (who/where) as money, and
     ``refund_to="card"`` beside a real amount must not read as an
-    unverifiable amount and deny every ceiling. Explicitly named
-    or declared fields are unaffected — the operator pinned them.
+    unverifiable amount and deny every ceiling — but
+    ``balance_due="1,000,000"`` is digit-bearing formatted money
+    and must not drop out of the candidate set either; it stays
+    unverifiable and fails closed. Explicitly named or declared
+    fields are unaffected — the operator pinned them.
 
     Strict mode (``unclassified_numeric="deny"``, #84 item 1):
     a numeric argument name detection cannot classify at all
@@ -795,7 +850,7 @@ def _amount_values(
         for v in found
         if not isinstance(v, bool)
         and (
-            _is_numeric_looking(v)
+            _may_be_formatted_amount(v)
             or not _is_secondary_only_amount_key(k)
         )
     )

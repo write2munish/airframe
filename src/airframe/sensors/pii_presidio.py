@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 from airframe.governance.errors import safe_str, validate_str_collection
@@ -39,8 +40,26 @@ _INSTALL_HINT = (
     "PresidioPIISensor requires the optional PII extra: "
     "pip install 'airframe-harness[pii]' "
     "(presidio-analyzer + presidio-anonymizer + a spaCy model, "
-    "e.g. python -m spacy download en_core_web_sm)"
+    "e.g. pip install en_core_web_sm)"
 )
+
+
+def _model_install_hint(spacy_model: str) -> str:
+    """Actionable hint when the spaCy model is missing/broken (#85).
+
+    Presidio auto-downloads a missing model over the network, so
+    offline the raw network error surfaced instead of this hint.
+    The sensor preflight-checks the model and never lets that
+    download start.
+    """
+    return (
+        f"PresidioPIISensor requires the spaCy model "
+        f"{spacy_model!r}, which is not installed (or could not "
+        f"be loaded): pip install {spacy_model} "
+        f"(equivalently: python -m spacy download {spacy_model}); "
+        f"the PII extra itself is pip install "
+        f"'airframe-harness[pii]'"
+    )
 
 
 class PresidioPIISensor(Sensor):
@@ -119,12 +138,36 @@ class PresidioPIISensor(Sensor):
                     f"invalid custom pattern for {entity!r}: {exc}"
                 ) from exc
             validated_patterns[entity] = regex
+        if not isinstance(spacy_model, str) or not spacy_model.strip():
+            raise ValueError(
+                "spacy_model must be a non-empty string, "
+                f"got {spacy_model!r}"
+            )
+        if not isinstance(language, str) or not language.strip():
+            raise ValueError(
+                f"language must be a non-empty string, got {language!r}"
+            )
         try:
             from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer
             from presidio_analyzer.nlp_engine import NlpEngineProvider
             from presidio_anonymizer import AnonymizerEngine
         except ImportError as exc:
             raise ImportError(_INSTALL_HINT) from exc
+        # Preflight the spaCy model (#85): Presidio's engine
+        # auto-downloads a missing model, so offline/air-gapped
+        # construction died with a raw network error instead of
+        # the install hint. Check first; never start a download
+        # from a governance sensor constructor. A local model
+        # directory path is as valid as an installed package.
+        try:
+            import spacy
+        except ImportError as exc:
+            raise ImportError(_INSTALL_HINT) from exc
+        if not (
+            spacy.util.is_package(spacy_model)
+            or Path(spacy_model).exists()
+        ):
+            raise ImportError(_model_install_hint(spacy_model))
 
         self._name = name
         # Copies: caller mutation of entities/custom_patterns (or
@@ -140,10 +183,19 @@ class PresidioPIISensor(Sensor):
                 "models": [{"lang_code": language, "model_name": spacy_model}],
             }
         )
-        self._analyzer = AnalyzerEngine(
-            nlp_engine=provider.create_engine(),
-            supported_languages=[language],
-        )
+        try:
+            self._analyzer = AnalyzerEngine(
+                nlp_engine=provider.create_engine(),
+                supported_languages=[language],
+            )
+        except (ImportError, OSError) as exc:
+            # Model present but unloadable/incompatible, or a
+            # download/network failure slipped past the preflight
+            # (URLError/ConnectionError are OSError): the fix is
+            # the same install hint, not the raw error (#85).
+            raise ImportError(
+                _model_install_hint(spacy_model)
+            ) from exc
         # India recognizers ship with Presidio but are not in the default
         # registry; register them explicitly (payments-relevant IDs).
         try:

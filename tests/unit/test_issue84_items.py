@@ -9,6 +9,9 @@
    miss-refresh rate limit.
 3. Text fields with weaker money words (``refund_to="card"``)
    read as unverifiable amounts and denied ceilings.
+   Item 86 (follow-up): that fix dropped formatted money
+   strings (``balance_due="1,000,000"``) whole; digit-bearing
+   unparseable values fail closed again, digit-free text passes.
 4. ``airframe info`` dropped ``[pii]``/``[langgraph]`` as rich
    markup and listed only LangGraph (pinned in test_cli.py).
 5. ``total_at_checkout`` / ``total_charged`` missed step-up
@@ -311,6 +314,80 @@ def test_declared_weaker_word_text_still_fails_closed() -> None:
     with pytest.raises(Exception, match="verified"):
         _approve_with_ceiling(
             gate, {"amount": 5, "refund_to": "card"}, tool="charge")
+
+
+# --- item 86: formatted money strings in weaker fields ---
+#
+# Item 3 counted weaker fields only when the value parsed as a
+# number, so formatted money ("1,000,000") dropped out of the
+# candidate set and executed under ceilings/step-up — released
+# 0.5.0 denied the same calls. Line is digits: no numeric
+# character = who/where text, passes; digit-bearing but
+# unparseable = unverifiable, fails closed. Both directions,
+# ceiling and step-up, beside a small recognised amount.
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("balance_due", "1,000,000"),
+        ("balance_due", "$10,000,000"),
+        ("balance_due", "₹10,00,000"),
+        ("payment_due", "10 lakh"),
+        ("deposit_account", "ACC-123"),
+        ("refund_to", "card-1234"),
+        ("paid_by", "visa1234"),
+        ("balance_due", "1,0"),  # small but unparseable: no guessing
+        ("balance_due", "१० लाख"),  # Devanagari digits + unit word
+        ("balance_due", "10²"),  # superscript numeric
+        ("balance_due", "Ⅻ"),  # Roman numeral: isnumeric, not isdigit
+        ("balance_due", "十万"),  # CJK numerals
+        ("balance_due", ["1,000,000"]),  # hidden one level down
+        ("balance_due", {"x": "1,000,000"}),
+        ("balance_due", b"1,000,000"),
+    ],
+)
+def test_formatted_money_weaker_fields_fail_closed(
+    name: str, value: Any
+) -> None:
+    gate = HumanApprovalGate()
+    with pytest.raises(Exception, match="verified"):
+        _approve_with_ceiling(
+            gate, {"amount": 5, name: value}, tool="settle")
+    assert _step_up_gate().requires_approval(
+        "settle", {"amount": 5, name: value})
+
+
+def test_formatted_money_nested_weaker_field_fails_closed() -> None:
+    gate = HumanApprovalGate()
+    arguments = {"amount": 5, "payment": {"balance_due": "1,000,000"}}
+    with pytest.raises(Exception, match="verified"):
+        _approve_with_ceiling(gate, arguments, tool="settle")
+    assert _step_up_gate().requires_approval("settle", arguments)
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("refund_to", "card"),
+        ("paid_by", "alice"),
+        ("deposit_account", "savings"),
+        ("payment_due", "tomorrow"),
+        ("balance_due", "card"),
+        ("balance_due", None),
+        ("deposit_account", {"bank": "x"}),
+        ("refund_to", ["card"]),
+    ],
+)
+def test_digit_free_weaker_fields_still_pass(
+    name: str, value: Any
+) -> None:
+    gate = HumanApprovalGate()
+    decision = _approve_with_ceiling(
+        gate, {"amount": 5, name: value}, tool="settle")
+    assert decision.approved
+    assert not _step_up_gate().requires_approval(
+        "settle", {"amount": 5, name: value})
 
 
 # --- item 2: MCP negative cache / miss rate limit ---

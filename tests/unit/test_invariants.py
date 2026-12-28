@@ -42,6 +42,8 @@ from airframe import (
 from airframe.governance.errors import ApprovalRejectedError
 from airframe.integrations.mcp import govern_mcp_session
 
+pytestmark = pytest.mark.slow
+
 _BENIGN_KEYS = (
     "total_pages", "total_items", "minor_version", "max_value",
     "default_value", "sum_of_squares", "sum", "align",

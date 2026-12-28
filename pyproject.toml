@@ -95,6 +95,9 @@ packages = ["src/airframe"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+    "slow: sleep/cancellation timing tests and fuzz/invariant suites (CI runs all tests)",
+]
 
 [tool.ruff]
 line-length = 100

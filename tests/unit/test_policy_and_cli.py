@@ -1,14 +1,17 @@
-"""Tests for policy-as-config (policy.yaml / policy.json) front door (#34)."""
+"""policy.yaml/json loading, CLI commands, demo/API surface, and flagship example."""
 
 from __future__ import annotations
 
+import asyncio
 import builtins
+import importlib.util
 import json
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
+import airframe
 from airframe import (
     ALLOW_ALL_TOOLS,
     ApprovalRule,
@@ -21,7 +24,12 @@ from airframe import (
     load_policy,
 )
 from airframe.cli import app
+from airframe.demo import run_demo
 from airframe.policy import build_harness_from_policy
+
+# --------------------------------------------------------------------------
+# Section: policy_yaml
+# --------------------------------------------------------------------------
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples"
 
@@ -249,3 +257,89 @@ def test_cli_check_command(tmp_path: Path) -> None:
     fail = runner.invoke(app, ["check", str(bad)])
     assert fail.exit_code == 1
     assert "Invalid policy" in fail.output
+
+
+# --------------------------------------------------------------------------
+# Section: cli
+# --------------------------------------------------------------------------
+
+runner = CliRunner()
+
+
+def test_cli_version():
+    result = runner.invoke(app, ["--version"])
+    assert result.exit_code == 0
+    assert "Airframe version" in result.stdout
+
+
+def test_cli_info():
+    result = runner.invoke(app, ["info"])
+    assert result.exit_code == 0
+    assert "governance harness for AI agents" in result.stdout
+    # #84 item 4: rich markup must not swallow the extra names,
+    # and all four adapters are listed.
+    for extra in ("[pii]", "[langgraph]", "[mcp]",
+                  "[openai-agents]", "[crewai]"):
+        assert extra in result.stdout, extra
+    for adapter in ("LangGraph", "MCP", "OpenAI Agents", "CrewAI"):
+        assert adapter in result.stdout, adapter
+
+
+def test_cli_demo_one_allow_three_denials():
+    result = runner.invoke(app, ["demo"])
+    assert result.exit_code == 0
+    assert result.stdout.count("ALLOW") >= 1
+    assert result.stdout.count("DENY") >= 3
+
+
+# --------------------------------------------------------------------------
+# Section: demo_and_api
+# --------------------------------------------------------------------------
+
+def test_top_level_governance_api():
+    for name in [
+        "ToolRegistry", "ToolRunner", "BudgetTracker", "HumanApprovalGate",
+        "BudgetExceededError", "ApprovalRejectedError", "PresidioPIISensor",
+        "SensorPipeline",
+    ]:
+        assert hasattr(airframe, name), name
+
+
+def test_demo_one_allow_three_denials():
+    lines = asyncio.run(run_demo())
+    assert len(lines) == 4
+    assert lines[0].startswith("ALLOW")
+    assert all(line.startswith("DENY") for line in lines[1:])
+
+
+# --------------------------------------------------------------------------
+# Section: flagship_example
+# --------------------------------------------------------------------------
+
+def _load_demo():
+    path = Path(__file__).resolve().parents[2] / "examples" / "payments_agent_denial.py"
+    spec = importlib.util.spec_from_file_location("payments_agent_denial", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+async def test_flagship_demo_allows_one_and_denies_three() -> None:
+    lines = await _load_demo().run_demo()
+
+    assert len(lines) == 4
+    assert lines[0].startswith("ALLOW  get_balance")
+    assert lines[1].startswith("DENY   refund_payment")
+    assert "Disallowed tool 'refund_payment'" in lines[1]
+    assert lines[2].startswith("DENY   delete_customer_record")
+    assert "rejected by human operator" in lines[2]
+    assert lines[3].startswith("DENY   budget reserve")
+    assert "Cost budget exceeded" in lines[3]
+
+
+def test_approval_gate_matches_snake_case_tool_names() -> None:
+    gate = HumanApprovalGate()
+
+    assert gate.requires_approval("delete_customer_record") is True
+    assert gate.requires_approval("get_balance") is False

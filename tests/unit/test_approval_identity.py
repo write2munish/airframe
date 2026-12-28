@@ -290,7 +290,12 @@ def test_real_clock_default_still_works():
         approver="munish", auth_method="passkey",
         authenticated_at=time.time() - 5,
     )
-    assert gate.request_approval("delete x", lambda _a: decision) is decision
+    result = gate.request_approval("delete x", lambda _a: decision)
+    assert result.approved is True
+    assert result.approver == "munish"
+    assert result.auth_method == "passkey"
+    assert result.consumed is True
+    assert result.approval_token is not None
 
 
 # --------------------------------------------------------------------------

@@ -1745,7 +1745,11 @@ class HumanApprovalGate:
         self._unclassified_numeric = validate_unclassified_numeric(
             unclassified_numeric
         )
-        self.approval_store = approval_store
+        self.approval_store: CallBoundApprovalStore = (
+            approval_store
+            if approval_store is not None
+            else CallBoundApprovalStore(_clock=_clock)
+        )
         self.payload_resolver = payload_resolver
         self.policy_version = policy_version
         self.approval_token_ttl_seconds = normalised_token_ttl
@@ -1779,6 +1783,9 @@ class HumanApprovalGate:
         *,
         untrusted_rationale: str | None = None,
         over_ceiling_exception: bool = False,
+        requested_cost_usd: float | None = None,
+        committed_cost_usd: float | None = None,
+        ceiling_cost_usd: float | None = None,
     ) -> ApprovalRequest:
         """Build a WYSIWYS ``ApprovalRequest`` from the single canonical payload (#52)."""
         canon = canonical_call_payload(
@@ -1798,6 +1805,9 @@ class HumanApprovalGate:
             policy_version=self.policy_version,
             untrusted_rationale=untrusted_rationale,
             over_ceiling_exception=over_ceiling_exception,
+            requested_cost_usd=requested_cost_usd,
+            committed_cost_usd=committed_cost_usd,
+            ceiling_cost_usd=ceiling_cost_usd,
         )
 
     @property
@@ -2174,8 +2184,13 @@ class HumanApprovalGate:
                 f": {redact_argument_values(decision.reason, arguments)}"
                 if decision.reason else ""
             )
+            context = (
+                " (over-ceiling budget exception)"
+                if request.over_ceiling_exception
+                else ""
+            )
             raise ApprovalRejectedError(
-                "Operation rejected by human operator: "
+                f"Operation rejected by human operator{context}: "
                 f"'{tool_name or request.tool}'{detail}",
                 decision=decision,
                 reason_code=DenialReason.APPROVAL_REJECTED,

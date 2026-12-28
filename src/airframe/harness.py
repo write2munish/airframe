@@ -949,11 +949,23 @@ class Harness:
                     and self.runner.approval_callback is not None
                 ):
                     try:
-                        # Over-ceiling approval (#52): ask for a single-use,
-                        # call-bound one-call exception. The budget ceiling
-                        # itself NEVER moves.
+                        # Over-ceiling approval (#52, #112): ask for a
+                        # single-use, call-bound one-call exception showing
+                        # requested, committed, and ceiling amounts. The
+                        # budget ceiling itself NEVER moves.
+                        with self.budget._lock:
+                            committed_cost = (
+                                self.budget.total_cost_usd
+                                + self.budget.reserved_cost_usd
+                            )
+                            ceiling_cost = self.budget.max_cost_usd
                         req = gate.build_request(
-                            name, arguments, over_ceiling_exception=True
+                            name,
+                            arguments,
+                            over_ceiling_exception=True,
+                            requested_cost_usd=self.estimated_cost_usd,
+                            committed_cost_usd=committed_cost,
+                            ceiling_cost_usd=ceiling_cost,
                         )
                         exc_decision = gate.request_approval(
                             req,

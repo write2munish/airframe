@@ -548,7 +548,18 @@ negative cache and the rate limit, and refreshes immediately.
 `list_tools` failures are cached only briefly and fall back to
 LRU registration, so real tools are not denied.
 
-Example: [`examples/mcp_governance.py`](../examples/mcp_governance.py).
+Examples:
+- [`examples/mcp_real_server.py`](../examples/mcp_real_server.py) — real MCP subprocess over stdio (payments & refunds, 0 API keys, `pip install 'airframe-harness[mcp]'`).
+- [`examples/mcp_governance.py`](../examples/mcp_governance.py) — lightweight mock session variant (no `[mcp]` extra needed).
+
+To govern a third-party stdio server such as `@modelcontextprotocol/server-filesystem`, swap only `StdioServerParameters`:
+
+```python
+params = StdioServerParameters(
+    command="npx",
+    args=["-y", "@modelcontextprotocol/server-filesystem", "/tmp/demo"],
+)
+```
 
 ## Call-bound approval (#52)
 

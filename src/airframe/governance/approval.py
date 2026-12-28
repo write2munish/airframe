@@ -12,9 +12,10 @@ import unicodedata
 import warnings
 from asyncio import CancelledError
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Any, Callable, Iterable, Literal, cast
 
 from airframe.governance.errors import (
@@ -47,6 +48,104 @@ def validate_unclassified_numeric(
             "unclassified_numeric must be 'warn' or 'deny'"
         )
     return cast(UnclassifiedNumericPolicy, value)
+
+
+_ExactNumber = Decimal | Fraction | float
+
+
+def _coerce_exact_amount(value: Any) -> _ExactNumber | None:
+    """Exact numeric representation for threshold/ceiling comparisons (#95).
+
+    Preserves full precision for ``int``, ``Decimal``, ``Fraction``, and
+    numeric strings so values above ``2**53`` (or high-precision decimals
+    like ``100000000000000000.01``) never round down to a threshold.
+    Non-finite values return ``None``; finite magnitudes exceeding
+    Decimal's exponent range return signed ``math.inf`` so ceilings
+    still bind without raising ``OverflowError``.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, Fraction):
+        return value
+    if isinstance(value, numbers.Integral):
+        return Decimal(int(value))
+    if isinstance(value, float):
+        return Decimal(str(value)) if math.isfinite(value) else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        try:
+            parsed = Decimal(stripped)
+        except InvalidOperation:
+            return None
+        return parsed if parsed.is_finite() else None
+    if isinstance(value, numbers.Real):
+        try:
+            if not math.isfinite(value):
+                return None
+            return Decimal(str(value))
+        except OverflowError:
+            return math.inf if value > 0 else -math.inf  # type: ignore[operator]
+        except (InvalidOperation, ValueError):
+            return None
+    return None
+
+
+def _exact_abs(value: _ExactNumber) -> _ExactNumber:
+    """Exact magnitude: ``Decimal.copy_abs()`` avoids context precision rounding."""
+    if isinstance(value, Decimal):
+        return value.copy_abs()
+    if isinstance(value, Fraction):
+        return abs(value)
+    return abs(value)
+
+
+def _exact_cmp(left: _ExactNumber, right: _ExactNumber) -> int:
+    """Exact ordering between two values from ``_coerce_exact_amount``."""
+    if isinstance(left, float) or isinstance(right, float):
+        if left < right:
+            return -1
+        if left > right:
+            return 1
+        return 0
+    if isinstance(left, Decimal) and isinstance(right, Decimal):
+        if left < right:
+            return -1
+        if left > right:
+            return 1
+        return 0
+    if isinstance(left, Fraction) and isinstance(right, Fraction):
+        if left < right:
+            return -1
+        if left > right:
+            return 1
+        return 0
+    # One Decimal, one Fraction: compare via exact integer ratios when
+    # the Decimal exponent is reasonable; huge exponents outrank normal
+    # Fractions by sign/direction alone.
+    frac: Fraction = left if isinstance(left, Fraction) else right  # type: ignore[assignment]
+    dec: Decimal = right if isinstance(left, Fraction) else left  # type: ignore[assignment]
+    if dec.is_zero():
+        cmp_val = 1 if frac > 0 else (-1 if frac < 0 else 0)
+    elif frac == 0:
+        cmp_val = -1 if dec > 0 else 1
+    elif (frac < 0) != dec.is_signed():
+        cmp_val = -1 if frac < 0 else 1
+    else:
+        adj = dec.adjusted()
+        if isinstance(adj, int) and abs(adj) > 100_000:
+            # Extremely large or small Decimal vs Fraction: avoid
+            # allocating an enormous integer ratio.
+            if adj > 100_000:
+                cmp_val = -1 if frac > 0 else 1
+            else:
+                cmp_val = 1 if frac > 0 else -1
+        else:
+            num, den = dec.as_integer_ratio()
+            dec_frac = Fraction(num, den)
+            cmp_val = 1 if frac > dec_frac else (-1 if frac < dec_frac else 0)
+    return cmp_val if isinstance(left, Fraction) else -cmp_val
 
 
 def _coerce_amount(value: Any) -> float | None:
@@ -605,9 +704,21 @@ _VALUE_CONFIG_PREFIXES = frozenset({
 })
 
 
+def _strip_format_and_nfkc(name: str) -> str:
+    """NFKC-fold and strip invisible Unicode format characters (category Cf)."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKC", name)
+        if unicodedata.category(ch) != "Cf"
+    )
+
+
 def _name_tokens(name: str) -> list[str]:
     """snake_case / camelCase / hyphenated name -> lowercase tokens."""
-    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)
+    # Fold fullwidth Latin (e.g. ``ａｍｏｕｎｔ``) and drop invisible
+    # format characters (category Cf, e.g. zero-width space) so they
+    # cannot split a token (``am<ZWSP>ount``) or hide a name (#94).
+    normalised = _strip_format_and_nfkc(name)
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", normalised)
     spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
     return [t for t in re.split(r"[^a-z]+", spaced.lower()) if t]
 
@@ -741,7 +852,11 @@ def _is_unrecognised_numeric_name(name: str) -> bool:
         | {"total", "sum", "value", "minor", "per", "of", "check"}
     )
     tokens = _name_tokens(name)
-    return bool(tokens) and not any(t in known for t in tokens)
+    if not tokens:
+        # Non-empty non-ASCII / symbol-only name (e.g. "रकम", "金额"):
+        # detection cannot classify it, so treat as unrecognised (#94).
+        return bool(name.strip())
+    return not any(t in known for t in tokens)
 
 
 @dataclass
@@ -1078,6 +1193,12 @@ class ApprovalRule:
     lt: float | None = None
     equals: Any = None
     allowed_auth_methods: Iterable[str] | None = None
+    _exact_gt: _ExactNumber | None = field(
+        default=None, init=False, repr=False, compare=True
+    )
+    _exact_lt: _ExactNumber | None = field(
+        default=None, init=False, repr=False, compare=True
+    )
 
     def __post_init__(self) -> None:
         for field_name in ("tool", "argument"):
@@ -1089,9 +1210,10 @@ class ApprovalRule:
         for name in ("gt", "lt"):
             value = getattr(self, name)
             if value is not None:
-                object.__setattr__(
-                    self, name, _strict_number(value, f"ApprovalRule.{name}")
-                )
+                normalised = _strict_number(value, f"ApprovalRule.{name}")
+                exact = _coerce_exact_amount(value)
+                object.__setattr__(self, name, normalised)
+                object.__setattr__(self, f"_exact_{name}", exact)
         object.__setattr__(
             self,
             "allowed_auth_methods",
@@ -1104,7 +1226,7 @@ class ApprovalRule:
         arguments: dict[str, Any],
         _scan: _ArgumentScan | None = None,
     ) -> bool:
-        if tool_name != self.tool:
+        if tool_name != self.tool and tool_name.strip() != self.tool.strip():
             return False
         if self.gt is None and self.lt is None and self.equals is None:
             # Predicate-less rule: always require approval for this
@@ -1127,6 +1249,16 @@ class ApprovalRule:
             return any(bool(value == self.equals) for value in values) or bool(
                 _scan is not None and _scan.truncated
             )
+        gt_threshold = (
+            self._exact_gt
+            if self._exact_gt is not None
+            else _coerce_exact_amount(self.gt)
+        )
+        lt_threshold = (
+            self._exact_lt
+            if self._exact_lt is not None
+            else _coerce_exact_amount(self.lt)
+        )
         for value in values:
             if _is_nonfinite_number(value):
                 # NaN compares False against every threshold, so without
@@ -1134,7 +1266,7 @@ class ApprovalRule:
                 # Force the approval gate, which denies non-finite
                 # amounts outright.
                 return True
-            coerced = _coerce_amount(value)
+            coerced = _coerce_exact_amount(value)
             if coerced is None:
                 # Present but unreadable as a number ("99999x", a dict,
                 # a list from an untyped/Any/str parameter): it cannot
@@ -1150,10 +1282,15 @@ class ApprovalRule:
                 continue
             # Magnitude binds for gt thresholds (#57): a -20000 refund
             # is as consequential as +20000 and must not slip under a
-            # gt=5000 approval rule by sign alone.
-            if self.gt is not None and abs(coerced) > self.gt:
+            # gt=5000 approval rule by sign alone. Exact comparison
+            # prevents float rounding past 2**53 from bypassing gt (#95).
+            if gt_threshold is not None and _exact_cmp(
+                _exact_abs(coerced), gt_threshold
+            ) > 0:
                 return True
-            if self.lt is not None and coerced < self.lt:
+            if lt_threshold is not None and _exact_cmp(
+                coerced, lt_threshold
+            ) < 0:
                 return True
         # Visible values are under the threshold, but an
         # uninspectable part of the payload could hold a larger one.
@@ -1212,6 +1349,9 @@ class Delegation:
     # Input may be datetime | epoch | ISO string; stored as epoch float.
     expires_at: datetime | float | str | None = None
     granted_by: str | None = None
+    _exact_max_amount: _ExactNumber | None = field(
+        default=None, init=False, repr=False, compare=True
+    )
 
     def __post_init__(self) -> None:
         if self.tools is not None:
@@ -1222,13 +1362,12 @@ class Delegation:
                 validate_str_collection(self.tools, "Delegation.tools"),
             )
         if self.max_amount is not None:
-            object.__setattr__(
-                self,
-                "max_amount",
-                _strict_number(
-                    self.max_amount, "Delegation.max_amount", minimum=0.0
-                ),
+            normalised = _strict_number(
+                self.max_amount, "Delegation.max_amount", minimum=0.0
             )
+            exact = _coerce_exact_amount(self.max_amount)
+            object.__setattr__(self, "max_amount", normalised)
+            object.__setattr__(self, "_exact_max_amount", exact)
         if self.amount_argument is not None and (
             not isinstance(self.amount_argument, str)
             or not self.amount_argument.strip()
@@ -1426,6 +1565,7 @@ class HumanApprovalGate:
             )
         )
         normalised_threshold: float | None = None
+        exact_threshold: _ExactNumber | None = None
         if auth_method_amount_threshold is not None:
             if allowed_auth_methods is None:
                 raise ValueError(
@@ -1436,6 +1576,7 @@ class HumanApprovalGate:
                 "auth_method_amount_threshold",
                 minimum=0.0,
             )
+            exact_threshold = _coerce_exact_amount(auth_method_amount_threshold)
         if not isinstance(require_identity, bool):
             raise ValueError(
                 "require_identity must be a bool, "
@@ -1486,6 +1627,7 @@ class HumanApprovalGate:
         self.require_identity = require_identity
         self.allowed_auth_methods = _normalise_auth_methods(allowed_auth_methods)
         self.auth_method_amount_threshold = normalised_threshold
+        self._exact_auth_method_amount_threshold = exact_threshold
         self.auth_method_amount_argument = auth_method_amount_argument
         # Declared amount arguments per tool (#81), validated like
         # every other policy collection: a bare string mapping or
@@ -1642,7 +1784,8 @@ class HumanApprovalGate:
             # One traversal shared by every rule + step-up (#70 r3).
             scan = _scan_arguments(arguments)
             if any(
-                rule.matches(name, arguments, scan) for rule in self.rules
+                rule.matches(command_or_action, arguments, scan)
+                for rule in self.rules
             ):
                 return True
             if self._strict_unclassified_rule_triggered(
@@ -1669,9 +1812,10 @@ class HumanApprovalGate:
         """
         if self._unclassified_numeric != "deny":
             return False
+        stripped_tool = tool_name.strip()
         thresholds = [
             rule for rule in self.rules
-            if rule.tool == tool_name
+            if (rule.tool == tool_name or rule.tool.strip() == stripped_tool)
             and (rule.gt is not None or rule.lt is not None)
         ]
         if not thresholds:
@@ -1686,25 +1830,43 @@ class HumanApprovalGate:
             if "." not in n
         } | {
             rule.argument for rule in self.rules
-            if rule.tool == tool_name and "." not in rule.argument
+            if (rule.tool == tool_name or rule.tool.strip() == stripped_tool)
+            and "." not in rule.argument
         }
         if self.auth_method_amount_argument:
             exempt.add(self.auth_method_amount_argument)
         for name, found in scan.by_name.items():
-            if name in exempt or not _is_unrecognised_numeric_name(name):
+            if name in exempt:
+                continue
+            obfuscated = _strip_format_and_nfkc(name) != name
+            if not obfuscated and not _is_unrecognised_numeric_name(name):
                 continue
             for value in found:
                 if not _is_numeric_looking(value):
                     continue
                 if _is_nonfinite_number(value):
                     return True
-                coerced = _coerce_amount(value)
+                coerced = _coerce_exact_amount(value)
                 if coerced is None:
                     continue
                 for rule in thresholds:
-                    if rule.gt is not None and abs(coerced) > rule.gt:
+                    gt_threshold = (
+                        rule._exact_gt
+                        if rule._exact_gt is not None
+                        else _coerce_exact_amount(rule.gt)
+                    )
+                    lt_threshold = (
+                        rule._exact_lt
+                        if rule._exact_lt is not None
+                        else _coerce_exact_amount(rule.lt)
+                    )
+                    if gt_threshold is not None and _exact_cmp(
+                        _exact_abs(coerced), gt_threshold
+                    ) > 0:
                         return True
-                    if rule.lt is not None and coerced < rule.lt:
+                    if lt_threshold is not None and _exact_cmp(
+                        coerced, lt_threshold
+                    ) < 0:
                         return True
         return False
 
@@ -1737,7 +1899,13 @@ class HumanApprovalGate:
             self.auth_method_amount_argument, arguments, scan, tool_name
         )
         if amount is not None:
-            return abs(amount) > self.auth_method_amount_threshold
+            threshold = (
+                self._exact_auth_method_amount_threshold
+                if self._exact_auth_method_amount_threshold is not None
+                else _coerce_exact_amount(self.auth_method_amount_threshold)
+            )
+            assert threshold is not None
+            return _exact_cmp(_exact_abs(amount), threshold) > 0
         # Unverifiable amount, or an uninspectable payload that could
         # hide one: trigger, fail closed.
         return scan.truncated or any(
@@ -1908,9 +2076,17 @@ class HumanApprovalGate:
                     self.auth_method_amount_argument, arguments, scan,
                     tool_name,
                 )
+                threshold = (
+                    self._exact_auth_method_amount_threshold
+                    if self._exact_auth_method_amount_threshold is not None
+                    else _coerce_exact_amount(
+                        self.auth_method_amount_threshold
+                    )
+                )
+                assert threshold is not None
                 if (
                     amount is None
-                    or abs(amount) > self.auth_method_amount_threshold
+                    or _exact_cmp(_exact_abs(amount), threshold) > 0
                 ):
                     narrow(self.allowed_auth_methods)
         if tool_name is not None:
@@ -2040,7 +2216,12 @@ class HumanApprovalGate:
             , DenialReason.DELEGATION_SCOPE)
         if delegation.max_amount is not None:
             _ceiling = _coerce_amount(delegation.max_amount)
-            if _ceiling is None or not math.isfinite(_ceiling):
+            _exact_ceiling = (
+                delegation._exact_max_amount
+                if delegation._exact_max_amount is not None
+                else _coerce_exact_amount(delegation.max_amount)
+            )
+            if _ceiling is None or not math.isfinite(_ceiling) or _exact_ceiling is None:
                 deny("delegation max_amount is not a finite number", DenialReason.DELEGATION_CEILING)
             self._warn_undeclared_numeric_arguments(tool_name, arguments)
             amount = self._call_amount(
@@ -2052,9 +2233,12 @@ class HumanApprovalGate:
                     f"{delegation.max_amount} but no amount argument could be "
                     "verified for this call; denying fail-closed"
                 , DenialReason.DELEGATION_CEILING)
-            elif abs(amount) > _ceiling:  # type: ignore[operator]
+            elif (
+                _exact_ceiling is not None
+                and _exact_cmp(_exact_abs(amount), _exact_ceiling) > 0
+            ):
                 # Threshold yes, argument value no (#59). Compare
-                # against the coerced ceiling, never the raw field.
+                # exact magnitude against the exact ceiling (#95).
                 deny(
                     "amount exceeds delegation ceiling "
                     f"{_ceiling:g}"
@@ -2070,7 +2254,7 @@ class HumanApprovalGate:
         arguments: dict[str, Any],
         scan: _ArgumentScan | None = None,
         tool_name: str | None = None,
-    ) -> float | None:
+    ) -> _ExactNumber | None:
         declared = self.declared_amount_arguments(tool_name)
         if scan is None:
             scan = _scan_arguments(arguments)
@@ -2085,11 +2269,11 @@ class HumanApprovalGate:
             # dotted paths, with auto-detection suppressed by an
             # explicit name, are verified by construction.)
             return None
-        amounts: list[float] = []
-        for name, raw in self._amount_values_for(
+        amounts: list[_ExactNumber] = []
+        for _name, raw in self._amount_values_for(
             tool_name, arguments, amount_argument, scan
         ):
-            amount = _coerce_amount(raw)
+            amount = _coerce_exact_amount(raw)
             if amount is None:
                 return None
             # Minor units compare RAW, auto-detected or named:
@@ -2109,4 +2293,10 @@ class HumanApprovalGate:
         # bind the largest of them by magnitude, never whichever name
         # happens to be checked first, and a negative principal must
         # not hide behind a small positive fee.
-        return max(amounts, key=abs)
+        best = amounts[0]
+        best_abs = _exact_abs(best)
+        for candidate in amounts[1:]:
+            cand_abs = _exact_abs(candidate)
+            if _exact_cmp(cand_abs, best_abs) > 0:
+                best, best_abs = candidate, cand_abs
+        return best

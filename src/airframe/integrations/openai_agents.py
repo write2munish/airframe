@@ -30,6 +30,7 @@ from airframe.governance import (
     BudgetTracker,
     HumanApprovalGate,
     StallDetectedError,
+    UnclassifiedNumericPolicy,
 )
 from airframe.governance.errors import (
     _AllowAllTools,
@@ -117,6 +118,7 @@ def govern_tools(
     trace: bool | AirframeTracer | None = None,
     audit_policy: AuditPolicy | None = None,
     amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
+    unclassified_numeric: UnclassifiedNumericPolicy | None = None,
 ) -> list[Any]:
     """Return governed copies of OpenAI Agents SDK function tools.
 
@@ -143,6 +145,7 @@ def govern_tools(
                 else "fail_closed"
             ),
             amount_arguments=amount_arguments,
+            unclassified_numeric=unclassified_numeric,
         )
 
     else:
@@ -153,6 +156,7 @@ def govern_tools(
             approval_gate=approval_gate, tracer=tracer, trace=trace,
             audit_policy=audit_policy,
             amount_arguments=amount_arguments,
+            unclassified_numeric=unclassified_numeric,
         )
     def make_governed(tool: Any) -> Any:
         original_invoke = tool.on_invoke_tool

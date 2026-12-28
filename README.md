@@ -72,7 +72,11 @@ Money field with a name detection cannot recognise (`xyz`)?
 Declare it — `Harness(..., amount_arguments={"refund_payment": "xyz"})`
 or `@harness.govern(amount_argument="xyz")` — and delegation
 ceilings / step-up thresholds bind it whatever it is called;
-name detection remains the fallback.
+name detection remains the fallback. Or opt into strict mode,
+`Harness(..., unclassified_numeric="deny")`: any numeric
+argument detection cannot classify is treated as an amount, so
+a `premium` beside a recognised `fee` cannot execute under a
+ceiling with only a warning (default `"warn"`).
 
 Dry-run policy without executing: `harness.check("refund_payment", {...})`
 returns the decision and reason. Audit tracing is on by default:

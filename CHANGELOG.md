@@ -4,6 +4,38 @@ All notable changes to Airframe are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Strict mode for unclassified numeric arguments (#84 item 1):
+  `unclassified_numeric="deny"` on `Harness`, `HumanApprovalGate`
+  and every adapter treats a numeric argument name detection
+  cannot classify (e.g. `premium` beside a recognised `fee`) as
+  an amount, so delegation ceilings deny and step-up / amount-rule
+  thresholds trigger on it instead of executing under them with
+  only a warning. Default `"warn"` is unchanged. Declaring the
+  field classifies it; `amount_arguments={"tool": []}` asserts
+  the tool moves no money and turns strict mode off for that tool.
+
+### Fixed
+- MCP `list_tools` miss handling (#84 item 2): names the server
+  does not offer are negative-cached for
+  `list_tools_cache_ttl_seconds` and miss-triggered refreshes are
+  rate-limited per session, so invented names at agent pacing no
+  longer refetch a paginated listing on every call.
+  `invalidate_list_tools_cache()` (tools/list_changed) clears the
+  listing, negative cache and rate limit.
+- Text fields whose names contain weaker money words
+  (`refund_to="card"`, `paid_by`, `deposit_account`) no longer
+  read as unverifiable amounts and deny delegation ceilings;
+  they count only when the value looks numeric (#84 item 3).
+  Strong names and explicitly declared fields still fail closed.
+- `airframe info` no longer drops `[pii]` / `[langgraph]` as
+  rich markup, and lists all four adapters (LangGraph, MCP,
+  OpenAI Agents, CrewAI) (#84 item 4).
+- `total_at_checkout`, `total_charged` and `total_refunded` now
+  bind step-up thresholds and delegation ceilings (#84 item 5).
+
 ## [0.5.0] - 2026-12-26
 
 ### Security

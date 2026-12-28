@@ -52,8 +52,17 @@ def info() -> None:
     console.print(f"Version: [green]{airframe.__version__}[/green]")
     console.print("\n[bold]Governance core:[/bold]")
     console.print("  • allowlists, human-approval gates, atomic budget gating")
-    console.print("  • executable guards + sensors (incl. Presidio PII, [pii] extra)")
-    console.print("  • audit traces; LangGraph mounting ([langgraph] extra)")
+    # Escape the extra names: rich reads [pii] as markup and
+    # drops it from the output (#84 item 4).
+    console.print(
+        "  • executable guards + sensors "
+        "(incl. Presidio PII, \\[pii] extra)"
+    )
+    console.print(
+        "  • audit traces; adapters: LangGraph (\\[langgraph]), "
+        "MCP (\\[mcp]), OpenAI Agents (\\[openai-agents]), "
+        "CrewAI (\\[crewai])"
+    )
     console.print("\nTry: [cyan]airframe demo[/cyan]")
 
 

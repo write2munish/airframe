@@ -50,6 +50,8 @@ MONEY_NAMES = (
     "amount_in_minor_units", "subtotal", "withdrawal_sum",
     "lump_sum", "sum_due", "value_due", "value_total_due",
     "minor_total", "market_value", "asset_value",
+    # #84 item 5: total at the till / charged / refunded.
+    "total_at_checkout", "total_charged", "total_refunded",
 )
 
 # Benign names that must NOT bind (24+).
@@ -69,6 +71,7 @@ BENIGN_NAMES = (
     "payable_status", "balance_type", "expense_category",
     "tax_return", "balance_sheet", "check_sum", "sum_of_products",
     "amount_version", "price_category", "payment_method",
+    "total_at_noon", "total_at_home",
 )
 
 

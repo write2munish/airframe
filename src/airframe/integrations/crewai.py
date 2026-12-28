@@ -27,6 +27,7 @@ from airframe.governance import (
     BudgetTracker,
     HumanApprovalGate,
     StallDetectedError,
+    UnclassifiedNumericPolicy,
 )
 from airframe.governance.errors import _AllowAllTools
 from airframe.harness import (
@@ -59,6 +60,7 @@ def govern_tools(
     trace: bool | AirframeTracer | None = None,
     audit_policy: AuditPolicy | None = None,
     amount_arguments: Mapping[str, str | Iterable[str]] | None = None,
+    unclassified_numeric: UnclassifiedNumericPolicy | None = None,
 ) -> list[Any]:
     """Return governed copies of CrewAI tools, same names and schemas.
 
@@ -85,6 +87,7 @@ def govern_tools(
                 else "fail_closed"
             ),
             amount_arguments=amount_arguments,
+            unclassified_numeric=unclassified_numeric,
         )
     else:
         warn_ignored_adapter_kwargs(
@@ -94,6 +97,7 @@ def govern_tools(
             approval_gate=approval_gate, tracer=tracer, trace=trace,
             audit_policy=audit_policy,
             amount_arguments=amount_arguments,
+            unclassified_numeric=unclassified_numeric,
         )
     gov = harness
     for tool in tools:

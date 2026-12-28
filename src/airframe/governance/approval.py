@@ -382,12 +382,18 @@ def _may_be_number_word_amount(text: str) -> bool:
         if token in _CARDINAL_WORDS:
             # Currency symbol hugging the cardinal, either side
             # (``$fifty``, ``fifty $``); a symbol elsewhere in
-            # the text does not count.
-            before = folded[:matches[i].start()].rstrip()
-            after = folded[matches[i].end():].lstrip()
+            # the text does not count. Scan by index to avoid
+            # O(n^2) string slicing on large payloads (item 87).
+            left = matches[i].start() - 1
+            while left >= 0 and folded[left].isspace():
+                left -= 1
+            right = matches[i].end()
+            length = len(folded)
+            while right < length and folded[right].isspace():
+                right += 1
             if (
-                (before and before[-1] in _CURRENCY_SYMBOLS)
-                or (after and after[0] in _CURRENCY_SYMBOLS)
+                (left >= 0 and folded[left] in _CURRENCY_SYMBOLS)
+                or (right < length and folded[right] in _CURRENCY_SYMBOLS)
             ):
                 return True
         if token not in _CARDINAL_LIKE_WORDS:
@@ -1685,7 +1691,7 @@ class HumanApprovalGate:
         self.max_auth_age_seconds = normalised_max_age
         self.require_identity = require_identity
         self.allowed_auth_methods = _normalise_auth_methods(allowed_auth_methods)
-        self.auth_method_amount_threshold = normalised_threshold
+        self._auth_method_amount_threshold = normalised_threshold
         self._exact_auth_method_amount_threshold = exact_threshold
         self.auth_method_amount_argument = auth_method_amount_argument
         # Declared amount arguments per tool (#81), validated like
@@ -1702,12 +1708,33 @@ class HumanApprovalGate:
         self._undeclared_amount_warned: set[tuple[str, str]] = set()
         self._clock = _clock
 
+    @property
+    def auth_method_amount_threshold(self) -> float | None:
+        """Step-up auth amount threshold (single source of truth, item 90)."""
+        return self._auth_method_amount_threshold
+
+    @auth_method_amount_threshold.setter
+    def auth_method_amount_threshold(self, value: float | None) -> None:
+        if value is None:
+            self._auth_method_amount_threshold = None
+            self._exact_auth_method_amount_threshold = None
+            return
+        if self.allowed_auth_methods is None:
+            raise ValueError(
+                "auth_method_amount_threshold requires allowed_auth_methods"
+            )
+        self._auth_method_amount_threshold = _strict_number(
+            value, "auth_method_amount_threshold", minimum=0.0
+        )
+        self._exact_auth_method_amount_threshold = _coerce_exact_amount(value)
+
     def build_request(
         self,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
         *,
         untrusted_rationale: str | None = None,
+        over_ceiling_exception: bool = False,
     ) -> ApprovalRequest:
         """Build a WYSIWYS ``ApprovalRequest`` from the single canonical payload (#52)."""
         canon = canonical_call_payload(
@@ -1726,6 +1753,7 @@ class HumanApprovalGate:
             call_hash=call_hash,
             policy_version=self.policy_version,
             untrusted_rationale=untrusted_rationale,
+            over_ceiling_exception=over_ceiling_exception,
         )
 
     @property
@@ -2119,6 +2147,25 @@ class HumanApprovalGate:
             )
             decision = replace(decision, approval_token=consumed_token, consumed=True)
         elif self.approval_store is not None:
+            # Bind the token to the exact hash the human reviewed
+            # (request.call_hash), never re-resolving the destination
+            # before issuing — otherwise a payee swap during review
+            # would match both issue() and consume() (item 88).
+            pre_review_hash = (
+                request.call_hash
+                if request.call_hash is not None
+                else compute_call_hash(
+                    request.tool,
+                    request.arguments,
+                    resolver=self.payload_resolver,
+                    policy_version=request.policy_version,
+                )
+            )
+            pre_review_policy = (
+                request.policy_version
+                if request.call_hash is not None
+                else self.policy_version
+            )
             issued = self.approval_store.issue(
                 effective_tool,
                 effective_args,
@@ -2126,8 +2173,11 @@ class HumanApprovalGate:
                 auth_method=decision.auth_method,
                 ttl_seconds=self.approval_token_ttl_seconds,
                 resolver=self.payload_resolver,
-                policy_version=self.policy_version,
-                over_ceiling_exception=decision.allow_over_ceiling,
+                policy_version=pre_review_policy,
+                over_ceiling_exception=(
+                    decision.allow_over_ceiling or request.over_ceiling_exception
+                ),
+                call_hash=pre_review_hash,
             )
             consumed_token = self.approval_store.consume(
                 issued,

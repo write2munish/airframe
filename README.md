@@ -66,7 +66,7 @@ def refund_payment(account_id: str, amount_inr: float) -> dict: ...
 # <=5000 runs; >5000 pauses for approval; denials raise GovernanceDenied(kind=...)
 ```
 
-Dry-run any call without executing it: `harness.check("refund_payment", {"amount_inr": 99999})`.
+Dry-run any call without executing it: `harness.check("refund_payment", {"account_id": "acct_42", "amount_inr": 99999})`.
 
 ### Option 3: Mount on LangGraph, OpenAI Agents SDK, or CrewAI
 
@@ -84,7 +84,7 @@ tools = govern_tools(
 
 Or reuse a single `Harness` policy and trace across frameworks: `harness.mcp(session)`, `harness.langgraph(tools)`, `harness.openai_agents(tools)`, `harness.crewai(tools)`.
 
-Optional extras: `[mcp]`, `[langgraph]`, `[openai-agents]`, `[crewai]`, `[pii]`, `[otel]`, or `[all]`.
+Optional extras: `[yaml]`, `[mcp]`, `[langgraph]`, `[openai-agents]`, `[crewai]`, `[pii]`, `[otel]`, or `[all]`.
 
 ## What Airframe enforces (outside the prompt)
 
@@ -126,7 +126,7 @@ airframe report            # aggregate denials by kind/tool/reason (--json for C
 
 | Example | Shows |
 | :--- | :--- |
-| [`mcp_governance.py`](examples/mcp_governance.py) | MCP tool calls governed (allowlist, approval, budget, audit) |
+| [`mcp_governance.py`](examples/mcp_governance.py) | MCP tool calls governed — allowlist, approval, budget, audit (mock server) |
 | [`langgraph_governance.py`](examples/langgraph_governance.py) | Governance mounted on LangGraph tools |
 | [`openai_agents_governance.py`](examples/openai_agents_governance.py) | Governance mounted on OpenAI Agents SDK tools |
 | [`crewai_governance.py`](examples/crewai_governance.py) | Governance mounted on CrewAI tools |
@@ -168,7 +168,7 @@ Harness(..., amount_arguments={"refund_payment": "xyz"})
 def refund_payment(account_id: str, xyz: float) -> dict: ...
 ```
 
-Opt into strict mode with `unclassified_numeric="deny"` so any numeric argument detection cannot classify is treated as an amount rather than only warning (default `"warn"`). Declare `amount_arguments={"my_tool": []}` to mark a tool as moving no money.
+Opt into strict mode with `unclassified_numeric="deny"` so any **numeric** argument detection cannot classify is treated as an amount rather than only warning (default `"warn"`). Text-encoded or spelled-out amounts are not covered by `unclassified_numeric`; declare them via `amount_arguments`. Declare `amount_arguments={"my_tool": []}` to mark a tool as moving no money.
 </details>
 
 <details>
@@ -214,19 +214,18 @@ Setting `OTEL_EXPORTER_OTLP_ENDPOINT` also enables the bridge. Installing the ex
 
 ## Roadmap & honest limits
 
-**Shipped:** allowlists, argument-aware & identity-bound approvals, atomic budget gating, executable guards, Presidio PII sensor, JSONL/OTel traces, MCP / LangGraph / OpenAI Agents SDK / CrewAI adapters, denial report CLI.
+**Shipped:** allowlists, argument-aware & identity-bound approvals, call-bound single-use approval tokens (#52), `policy.yaml` front door (#34), atomic budget gating, executable guards, Presidio PII sensor, JSONL/OTel traces, MCP / LangGraph / OpenAI Agents SDK / CrewAI adapters, denial report CLI.
 
 **Next:**
-1. **Real MCP server example** (#44) & **`policy.yaml` front door** (#34)
-2. **Velocity / structuring checks** (#49) & **call-bound single-use approval tokens** (#52)
-3. **Durable approval gate** — pause, persist, resume (#10)
-4. **Prompt-injection sensor** (#12) & **Google ADK adapter** (#38)
-5. **Signed, exportable audit traces** (#47)
+1. **Real MCP server example** (#44) & **velocity / structuring checks** (#49)
+2. **Durable approval gate** — pause, persist, resume (#10)
+3. **Prompt-injection sensor** (#12) & **Google ADK adapter** (#38)
+4. **Signed, exportable audit traces** (#47)
 
 **Honest limits today:**
 - Budget gating is **in-process** only (see [ADR 0002](docs/adr/0002-budget-concurrency-model.md)); cross-process quota leases are not built yet.
 - Approvals are **synchronous** (durable pause/resume is tracked in #10).
-- Auto-detected amount names and text parsing are best-effort; declare `amount_arguments` or enable `unclassified_numeric="deny"` for strict enforcement.
+- Auto-detected amount names and text parsing are best-effort; declare `amount_arguments` for money fields (including text-encoded amounts) or enable `unclassified_numeric="deny"` for strict enforcement on numeric arguments.
 - PII redaction is best-effort — use `mode="block"` or keep sensitive data out of prompts for hard requirements.
 
 ## Developing
@@ -234,7 +233,7 @@ Setting `OTEL_EXPORTER_OTLP_ENDPOINT` also enables the bridge. Installing the ex
 ```bash
 git clone https://github.com/write2munish/airframe.git
 cd airframe
-pip install -e ".[dev,langgraph,pii,mcp,otel,openai-agents,crewai]"
+pip install -e ".[dev,langgraph,pii,mcp,otel,openai-agents,crewai,yaml]"
 python -m spacy download en_core_web_sm   # PII tests/example only
 pytest tests/unit -v
 ruff check --select E4,E7,E9,F,I src tests examples

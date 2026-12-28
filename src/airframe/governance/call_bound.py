@@ -185,6 +185,7 @@ class CallBoundApprovalStore:
         self._lock = threading.Lock()
         self._entries: dict[str, _TokenEntry] = {}
         self._by_idempotency_key: dict[str, str] = {}
+        self._unknown_call_hashes: set[str] = set()
 
     def issue(
         self,
@@ -198,8 +199,14 @@ class CallBoundApprovalStore:
         policy_version: str | None = None,
         over_ceiling_exception: bool = False,
         idempotency_key: str | None = None,
+        call_hash: str | None = None,
     ) -> CallBoundApprovalToken:
-        """Issue a fresh single-use approval token bound to the resolved call."""
+        """Issue a fresh single-use approval token bound to the resolved call.
+
+        When ``call_hash`` is supplied (e.g. ``request.call_hash`` captured
+        *before* human review), the token binds that exact pre-review hash
+        instead of re-resolving ``arguments`` after approval (item 88).
+        """
         ttl = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
         if (
             isinstance(ttl, bool)
@@ -208,16 +215,20 @@ class CallBoundApprovalStore:
             or ttl <= 0
         ):
             raise ValueError("ttl_seconds must be a finite number > 0")
-        call_hash = compute_call_hash(
-            tool_name,
-            arguments,
-            resolver=resolver,
-            policy_version=policy_version,
+        bound_hash = (
+            call_hash
+            if call_hash is not None
+            else compute_call_hash(
+                tool_name,
+                arguments,
+                resolver=resolver,
+                policy_version=policy_version,
+            )
         )
         now = self._clock()
         token = CallBoundApprovalToken(
             token_id=uuid.uuid4().hex,
-            call_hash=call_hash,
+            call_hash=bound_hash,
             tool_name=tool_name,
             issued_at=now,
             expires_at=now + float(ttl),
@@ -242,6 +253,14 @@ class CallBoundApprovalStore:
                             reason_code=DenialReason.APPROVAL_REUSED,
                             tool=tool_name,
                         )
+            if bound_hash in self._unknown_call_hashes:
+                raise ApprovalRejectedError(
+                    "Call outcome is UNKNOWN for this exact call; "
+                    "reconcile upstream status before issuing a new approval "
+                    "(never re-approve an unknown-outcome call)",
+                    reason_code=DenialReason.APPROVAL_REUSED,
+                    tool=tool_name,
+                )
             self._entries[token.token_id] = _TokenEntry(token)
             if idempotency_key is not None:
                 self._by_idempotency_key[idempotency_key] = token.token_id
@@ -351,6 +370,10 @@ class CallBoundApprovalStore:
                 detail=detail,
             )
             entry.outcome = outcome
+            if state == "unknown":
+                self._unknown_call_hashes.add(entry.token.call_hash)
+            else:
+                self._unknown_call_hashes.discard(entry.token.call_hash)
             return outcome
 
     def get_outcome(self, token_id_or_idempotency_key: str) -> ApprovalOutcome | None:

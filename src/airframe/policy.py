@@ -406,6 +406,7 @@ def build_gate_from_policy(config: PolicyConfig) -> HumanApprovalGate:
         auth_method_amount_argument=approval.auth_method_amount_argument,
         amount_arguments=merged_amounts or None,
         unclassified_numeric=unclassified,
+        policy_version=config.version,
     )
 
 

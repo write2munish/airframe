@@ -426,6 +426,7 @@ class ApprovalRequest(str):
     call_hash: str | None
     policy_version: str | None
     untrusted_rationale: str | None
+    over_ceiling_exception: bool
 
     def __new__(
         cls,
@@ -436,11 +437,13 @@ class ApprovalRequest(str):
         call_hash: str | None = None,
         policy_version: str | None = None,
         untrusted_rationale: str | None = None,
+        over_ceiling_exception: bool = False,
     ) -> "ApprovalRequest":
         args = _copy_arguments(arguments)
         canon = _copy_arguments(canonical_payload) if canonical_payload is not None else None
         display_args = canon.get("arguments", args) if canon is not None else args
-        rendered = f"{tool} {safe_json_dumps(display_args)}"
+        prefix = "[OVER-CEILING EXCEPTION] " if over_ceiling_exception else ""
+        rendered = f"{prefix}{tool} {safe_json_dumps(display_args)}"
         obj = super().__new__(cls, rendered)
         obj.tool = tool
         obj.arguments = args
@@ -448,6 +451,7 @@ class ApprovalRequest(str):
         obj.call_hash = call_hash
         obj.policy_version = policy_version
         obj.untrusted_rationale = untrusted_rationale
+        obj.over_ceiling_exception = bool(over_ceiling_exception)
         return obj
 
     @property
@@ -468,6 +472,7 @@ class ApprovalRequest(str):
             call_hash=self.call_hash,
             policy_version=self.policy_version,
             untrusted_rationale=self.untrusted_rationale,
+            over_ceiling_exception=self.over_ceiling_exception,
         )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "ApprovalRequest":
@@ -478,6 +483,7 @@ class ApprovalRequest(str):
             call_hash=self.call_hash,
             policy_version=self.policy_version,
             untrusted_rationale=self.untrusted_rationale,
+            over_ceiling_exception=self.over_ceiling_exception,
         )
 
 

@@ -952,7 +952,9 @@ class Harness:
                         # Over-ceiling approval (#52): ask for a single-use,
                         # call-bound one-call exception. The budget ceiling
                         # itself NEVER moves.
-                        req = gate.build_request(name, arguments)
+                        req = gate.build_request(
+                            name, arguments, over_ceiling_exception=True
+                        )
                         exc_decision = gate.request_approval(
                             req,
                             self.runner.approval_callback,

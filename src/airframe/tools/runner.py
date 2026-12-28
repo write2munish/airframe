@@ -440,6 +440,7 @@ class ToolRunner:
             )
 
         # 4. Human-in-the-Loop approval gate check for destructive operations
+        approval_token = None
         if tool_name in self._approval_required_tools or (
             self.approval_gate.requires_approval(tool_name, call_kwargs)
         ):
@@ -475,8 +476,18 @@ class ToolRunner:
                     _pending_kind="approval",
                     tool_name=tool_name, arguments=call_kwargs,
                 )
+            approval_token = decision.approval_token
             if approval_attrs is not None:
                 approval_attrs.update(decision.trace_attributes())
+
+        def _record_outcome(state: str, detail: str | None = None) -> None:
+            store = self.approval_gate.approval_store
+            if store is not None and approval_token is not None:
+                store.record_outcome(
+                    approval_token.token_id,
+                    state,  # type: ignore[arg-type]
+                    detail=detail,
+                )
 
         # 4b. Re-validate just before invocation: approval may have taken
         # longer than a budget hold's TTL. Deny here, before any side
@@ -485,6 +496,7 @@ class ToolRunner:
             try:
                 pre_execute_callback()
             except BudgetExceededError as budget_err:
+                _record_outcome("failed_no_effect", detail="budget_exceeded")
                 return ToolExecutionResult(
                     tool_name=tool_name,
                     success=False,
@@ -499,6 +511,7 @@ class ToolRunner:
             output = await reg_tool.invoke(call_kwargs)
 
             elapsed_ms = (time.perf_counter() - start_t) * 1000.0
+            _record_outcome("succeeded")
             self._record_stall(
                 canonical_sig, success=True, error_message=None,
                 executed=True, tool_name=tool_name,
@@ -516,6 +529,7 @@ class ToolRunner:
                 # unknown. Mark it so budget settlement does not
                 # refund spend that may have happened; a pending
                 # worker future (sync tool) settles on completion.
+                _record_outcome("unknown", detail=type(exec_err).__name__)
                 exec_err._airframe_executed_started = True  # type: ignore[attr-defined]
                 pending = getattr(
                     exec_err, "_airframe_pending_future", None
@@ -571,6 +585,10 @@ class ToolRunner:
             # It still records toward the stall breaker: refunding
             # budget must not remove the loop brake.
             no_side_effect = isinstance(exec_err, NoSideEffectError)
+            _record_outcome(
+                "failed_no_effect" if no_side_effect else "unknown",
+                detail=type(exec_err).__name__,
+            )
             output = (
                 exec_err.output
                 if isinstance(exec_err, _ExecutedResultFailure)

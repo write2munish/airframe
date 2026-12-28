@@ -1075,6 +1075,95 @@ def test_issue105_runner_denies_post_consume_mutation_before_execution() -> None
     assert executed == []
 
 
+@pytest.mark.parametrize("trace_enabled", [False, True])
+@pytest.mark.parametrize("with_approval_rule", [False, True])
+def test_issue105_over_ceiling_denies_mutated_payload_before_execution(
+    tmp_path: Any,
+    trace_enabled: bool,
+    with_approval_rule: bool,
+) -> None:
+    executed: list[tuple[str, dict[str, Any]]] = []
+    meta: dict[str, Any] = {"payee": "alice"}
+    gate = HumanApprovalGate(
+        rules=(
+            [ApprovalRule("payout", "recipient", equals="acme")]
+            if with_approval_rule
+            else []
+        ),
+    )
+    tracer: Any = (
+        AirframeTracer(trace_dir=tmp_path) if trace_enabled else False
+    )
+    harness = Harness(
+        allowed_tools=["payout"],
+        budget=BudgetTracker(max_cost_usd=0.01),
+        estimated_cost_usd=0.05,
+        approval_gate=gate,
+        approval_callback=lambda _req: ApprovalDecision(
+            approved=True, approver="finance", allow_over_ceiling=True
+        ),
+        trace=tracer,
+    )
+
+    @harness.govern
+    def payout(recipient: str, meta: dict[str, Any]) -> dict[str, Any]:
+        executed.append((recipient, dict(meta)))
+        return {"ok": True}
+
+    orig_execute = harness.runner.execute
+
+    async def mutate_after_over_ceiling(*args: Any, **kwargs: Any) -> Any:
+        meta["payee"] = "mallory"
+        return await orig_execute(*args, **kwargs)
+
+    harness.runner.execute = mutate_after_over_ceiling  # type: ignore[method-assign]
+
+    with pytest.raises(GovernanceDenied) as exc_info:
+        payout("acme", meta)
+    assert exc_info.value.reason_code is DenialReason.APPROVAL_HASH_MISMATCH
+    assert executed == []
+
+
+def test_issue105_over_ceiling_denies_resolver_swap_before_execution() -> None:
+    executed: list[str] = []
+    accounts = {"vendor_1": "acct_alice"}
+
+    def resolver(_tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        out = dict(args)
+        out["resolved_account"] = accounts[args["vendor"]]
+        return out
+
+    gate = HumanApprovalGate(payload_resolver=resolver)
+    harness = Harness(
+        allowed_tools=["payout"],
+        budget=BudgetTracker(max_cost_usd=0.01),
+        estimated_cost_usd=0.05,
+        approval_gate=gate,
+        approval_callback=lambda _req: ApprovalDecision(
+            approved=True, approver="finance", allow_over_ceiling=True
+        ),
+        trace=False,
+    )
+
+    @harness.govern
+    def payout(vendor: str) -> dict[str, Any]:
+        executed.append(accounts[vendor])
+        return {"ok": True}
+
+    orig_execute = harness.runner.execute
+
+    async def swap_account(*args: Any, **kwargs: Any) -> Any:
+        accounts["vendor_1"] = "acct_mallory"
+        return await orig_execute(*args, **kwargs)
+
+    harness.runner.execute = swap_account  # type: ignore[method-assign]
+
+    with pytest.raises(GovernanceDenied) as exc_info:
+        payout("vendor_1")
+    assert exc_info.value.reason_code is DenialReason.APPROVAL_HASH_MISMATCH
+    assert executed == []
+
+
 # ---------------------------------------------------------------------------
 # Issue #110 (Item 98): Trivial variations of unknown-outcome calls (inv-42)
 # ---------------------------------------------------------------------------

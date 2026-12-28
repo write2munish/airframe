@@ -1087,6 +1087,11 @@ class Harness:
                 _audit_preflight_done=audit_preflight_done,
                 _audit_unavailable=audit_unavailable,
                 _extra_approval_attrs=extra_approval_attrs or None,
+                _over_ceiling_token=(
+                    over_ceiling_decision.approval_token
+                    if over_ceiling_decision is not None
+                    else None
+                ),
             )
         except AuditWriteError as err:
             # Execution completed but its audit record failed to

@@ -351,7 +351,15 @@ def canonical_call_payload(
     *before* display and hashing, so swapping the backing account after
     approval invalidates the token.
     """
-    raw_args = copy.deepcopy(dict(arguments or {}))
+    try:
+        raw_args = copy.deepcopy(dict(arguments or {}))
+    except Exception as err:
+        raise ApprovalRejectedError(
+            "Call arguments cannot be snapshotted safely "
+            f"({type(err).__name__}); denying fail-closed",
+            reason_code=DenialReason.INVALID_APPROVAL,
+            tool=tool_name,
+        ) from err
     if resolver is not None:
         try:
             resolved_args = copy.deepcopy(dict(resolver(tool_name, raw_args)))

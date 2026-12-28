@@ -42,6 +42,7 @@ from airframe.tools.registry import (
 )
 
 if TYPE_CHECKING:
+    from airframe.governance.call_bound import CallBoundApprovalToken
     from airframe.telemetry import AirframeTracer
 
 logger = logging.getLogger("airframe")
@@ -193,6 +194,7 @@ class ToolRunner:
         _audit_preflight_done: bool = False,
         _audit_unavailable: bool = False,
         _extra_approval_attrs: dict[str, Any] | None = None,
+        _over_ceiling_token: CallBoundApprovalToken | None = None,
     ) -> ToolExecutionResult:
         """Validate, govern, and execute a registered tool.
 
@@ -208,7 +210,8 @@ class ToolRunner:
             # under best_effort and warned once; attempting the span
             # would only warn again for the same failure (#70).
             return await self._execute(
-                tool_name, arguments, allowed_tools, pre_execute_callback
+                tool_name, arguments, allowed_tools, pre_execute_callback,
+                _over_ceiling_token=_over_ceiling_token,
             )
         # Fail closed before execution if the audit trace cannot be
         # written, rather than erroring after the side effect (#63).
@@ -228,7 +231,8 @@ class ToolRunner:
                 tool_name,
             )
             return await self._execute(
-                tool_name, arguments, allowed_tools, pre_execute_callback
+                tool_name, arguments, allowed_tools, pre_execute_callback,
+                _over_ceiling_token=_over_ceiling_token,
             )
         approval_attrs: dict[str, Any] = dict(_extra_approval_attrs or {})
         span_ctx = self.tracer.start_span(
@@ -241,6 +245,7 @@ class ToolRunner:
             result = await self._execute(
                 tool_name, arguments, allowed_tools, pre_execute_callback,
                 approval_attrs,
+                _over_ceiling_token=_over_ceiling_token,
             )
         except ApprovalRejectedError as err:
             span.set_attribute("decision", "DENY")
@@ -334,6 +339,7 @@ class ToolRunner:
         allowed_tools: list[str] | _AllowAllTools | None = None,
         pre_execute_callback: Callable[[], None] | None = None,
         approval_attrs: dict[str, Any] | None = None,
+        _over_ceiling_token: CallBoundApprovalToken | None = None,
     ) -> ToolExecutionResult:
         args = dict(arguments or {})
         if allowed_tools is None or isinstance(allowed_tools, _AllowAllTools):
@@ -509,20 +515,41 @@ class ToolRunner:
 
         # 4c. Re-verify the approved call hash right before invocation (#105):
         # detects post-consume mutations to caller-owned nested dicts/lists/sets
-        # and executes an isolated copy of the verified arguments.
+        # (on both normal approval and over-ceiling exception paths) and
+        # executes an isolated copy of the verified arguments.
         exec_kwargs = call_kwargs
-        if approval_token is not None and self.approval_gate.approval_store is not None:
-            try:
-                self.approval_gate.approval_store.verify_snapshot(
-                    approval_token,
-                    tool_name=tool_name,
-                    arguments=call_kwargs,
-                    resolver=self.approval_gate.payload_resolver,
-                    current_policy_version=self.approval_gate.policy_version,
-                )
-            except ApprovalRejectedError:
-                _record_outcome("failed_no_effect", detail="post_consume_mutation")
-                raise
+        store = self.approval_gate.approval_store
+        if store is not None and (
+            approval_token is not None or _over_ceiling_token is not None
+        ):
+            if _over_ceiling_token is not None:
+                try:
+                    store.verify_snapshot(
+                        _over_ceiling_token,
+                        tool_name=tool_name,
+                        arguments=args,
+                        resolver=self.approval_gate.payload_resolver,
+                        current_policy_version=self.approval_gate.policy_version,
+                    )
+                except ApprovalRejectedError:
+                    store.record_outcome(
+                        _over_ceiling_token.token_id,
+                        "failed_no_effect",
+                        detail="post_consume_mutation",
+                    )
+                    raise
+            if approval_token is not None and approval_token != _over_ceiling_token:
+                try:
+                    store.verify_snapshot(
+                        approval_token,
+                        tool_name=tool_name,
+                        arguments=call_kwargs,
+                        resolver=self.approval_gate.payload_resolver,
+                        current_policy_version=self.approval_gate.policy_version,
+                    )
+                except ApprovalRejectedError:
+                    _record_outcome("failed_no_effect", detail="post_consume_mutation")
+                    raise
             exec_kwargs = copy.deepcopy(call_kwargs)
 
         # 5. Invoke with coerced arguments

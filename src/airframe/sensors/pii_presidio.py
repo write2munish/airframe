@@ -40,7 +40,7 @@ _INSTALL_HINT = (
     "PresidioPIISensor requires the optional PII extra: "
     "pip install 'airframe-harness[pii]' "
     "(presidio-analyzer + presidio-anonymizer + a spaCy model, "
-    "e.g. pip install en_core_web_sm)"
+    "e.g. python -m spacy download en_core_web_sm)"
 )
 
 
@@ -51,14 +51,23 @@ def _model_install_hint(spacy_model: str) -> str:
     offline the raw network error surfaced instead of this hint.
     The sensor preflight-checks the model and never lets that
     download start.
+
+    Lead with ``python -m spacy download`` (#88 item 85b):
+    spaCy models are not on PyPI, so the earlier hint's first
+    command (``pip install <model>``) failed with "No matching
+    distribution found" on a PyPI index/proxy. Offline hosts
+    install the model wheel from the spaCy GitHub release or
+    an internal mirror instead.
     """
     return (
         f"PresidioPIISensor requires the spaCy model "
         f"{spacy_model!r}, which is not installed (or could not "
-        f"be loaded): pip install {spacy_model} "
-        f"(equivalently: python -m spacy download {spacy_model}); "
-        f"the PII extra itself is pip install "
-        f"'airframe-harness[pii]'"
+        f"be loaded): python -m spacy download {spacy_model}; "
+        f"spaCy models are not on PyPI, so offline/air-gapped "
+        f"hosts should install the model wheel from the spaCy "
+        f"GitHub release or an internal mirror instead "
+        f"(pip install <model-wheel>); the PII extra itself is "
+        f"pip install 'airframe-harness[pii]'"
     )
 
 

@@ -26,12 +26,20 @@ All notable changes to Airframe are documented here. The format follows
   whole (released 0.5.0 denied the same calls; no PyPI version
   affected). Digit-bearing unparseable values are unverifiable
   and fail closed again, including unicode digits; digit-free
-  text (`refund_to="card"`) still passes (#86).
+  text (`refund_to="card"`) still passes (#86). Spelled-out
+  amounts (`balance_due="ten lakh"`, `"one million dollars"`)
+  are digit-free too and executed the same way; a scale word
+  (hundred/dozen/thousand/lakh/crore/million/…) now fails
+  closed, while a bare cardinal (`payment_due="one day"`)
+  still passes (#88 item 86b).
 - `PresidioPIISensor` with a missing spaCy model surfaced
   Presidio's raw model-download network error instead of the
   install hint. Construction now preflight-checks the model
-  (never starting a download) and raises `ImportError` naming
-  `pip install en_core_web_sm` / `airframe-harness[pii]` (#85).
+  (never starting a download) and raises `ImportError` leading
+  with `python -m spacy download en_core_web_sm` (spaCy models
+  are not on PyPI; offline hosts install the model wheel from
+  the spaCy GitHub release or an internal mirror) and naming
+  `airframe-harness[pii]` (#85, #88 item 85b).
 - MCP `list_tools` miss handling (#84 item 2): names the server
   does not offer are negative-cached for
   `list_tools_cache_ttl_seconds` and miss-triggered refreshes are
@@ -42,8 +50,9 @@ All notable changes to Airframe are documented here. The format follows
 - Text fields whose names contain weaker money words
   (`refund_to="card"`, `paid_by`, `deposit_account`) no longer
   read as unverifiable amounts and deny delegation ceilings;
-  they count only when the value may be an amount — numeric or
-  digit-bearing (#84 item 3, #86).
+  they count only when the value may be an amount — numeric,
+  digit-bearing, or spelled out with a scale word
+  (#84 item 3, #86, #88 item 86b).
   Strong names and explicitly declared fields still fail closed.
 - `airframe info` no longer drops `[pii]` / `[langgraph]` as
   rich markup, and lists all four adapters (LangGraph, MCP,

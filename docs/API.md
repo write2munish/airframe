@@ -165,10 +165,15 @@ never bind. Below-threshold unclassified numerics pass — strict
 mode binds them as amounts, it does not ban them. A field
 amount-like only via a weaker money noun (`refund_to`,
 `paid_by`, `deposit_account`, `balance_due`) counts only when
-its value may be an amount — numeric, or digit-bearing text
-such as `"1,000,000"` / `"10 lakh"`, which stays unverifiable
-and fails closed — so digit-free `refund_to="card"` beside a
-real amount is not an unverifiable amount; explicitly
+its value may be an amount — numeric, digit-bearing text such
+as `"1,000,000"` / `"10 lakh"`, or a spelled-out amount such
+as `"ten lakh"` / `"one million dollars"` (a scale word —
+hundred, dozen, thousand, lakh, crore, million, … — alone or
+after a cardinal; `k`/`grand`/currency units only after a
+cardinal, as in `"ten k"` / `"ten dollars"`) — which stays
+unverifiable and fails closed, so `refund_to="card"` and a
+bare cardinal (`payment_due="one day"`) beside a real amount
+are not unverifiable amounts; explicitly
 named/declared fields and
 strong names (`refund_amount="lots"`) still fail closed.
 Minor units compare raw, auto-detected or explicitly named -
@@ -325,6 +330,11 @@ results = await pipeline.run(candidate_text)   # list[SensorResult]
 ```bash
 pip install 'airframe-harness[pii]' && python -m spacy download en_core_web_sm
 ```
+
+spaCy models are not on PyPI (`pip install en_core_web_sm`
+fails on a PyPI index/proxy); offline/air-gapped hosts install
+the model wheel from the spaCy GitHub release or an internal
+mirror instead.
 
 ```python
 from airframe import PresidioPIISensor

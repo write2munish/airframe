@@ -2174,9 +2174,7 @@ class HumanApprovalGate:
                 ttl_seconds=self.approval_token_ttl_seconds,
                 resolver=self.payload_resolver,
                 policy_version=pre_review_policy,
-                over_ceiling_exception=(
-                    decision.allow_over_ceiling or request.over_ceiling_exception
-                ),
+                over_ceiling_exception=decision.allow_over_ceiling,
                 call_hash=pre_review_hash,
             )
             consumed_token = self.approval_store.consume(

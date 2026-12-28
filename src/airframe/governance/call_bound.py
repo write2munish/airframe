@@ -66,7 +66,18 @@ def canonical_call_payload(
     approval invalidates the token.
     """
     raw_args = dict(arguments or {})
-    resolved_args = dict(resolver(tool_name, raw_args)) if resolver is not None else raw_args
+    if resolver is not None:
+        try:
+            resolved_args = dict(resolver(tool_name, raw_args))
+        except Exception as err:
+            raise ApprovalRejectedError(
+                "Destination resolver raised "
+                f"{type(err).__name__}; denying fail-closed",
+                reason_code=DenialReason.INVALID_APPROVAL,
+                tool=tool_name,
+            ) from err
+    else:
+        resolved_args = raw_args
     payload: dict[str, Any] = {
         "tool": tool_name,
         "arguments": resolved_args,

@@ -135,12 +135,22 @@ def test_item87_number_word_amount_scan_is_linear_and_preserves_behavior() -> No
     assert _may_be_number_word_amount("one day") is False
     assert _may_be_number_word_amount("$alice") is False
 
-    large_input = "one " * 80_000  # ~320 KB; previously ~3.2s due to O(n^2) slicing
-    start = time.perf_counter()
-    result = _may_be_number_word_amount(large_input)
-    elapsed = time.perf_counter() - start
-    assert result is False
-    assert elapsed < 0.5, f"Expected linear scan (<0.5s), took {elapsed:.3f}s"
+    def _median_seconds(text: str, runs: int = 3) -> float:
+        samples: list[float] = []
+        for _ in range(runs):
+            start = time.perf_counter()
+            assert _may_be_number_word_amount(text) is False
+            samples.append(time.perf_counter() - start)
+        return sorted(samples)[runs // 2]
+
+    # Compare 10x input sizes: linear ~10x, old quadratic slicing ~100x.
+    t_small = _median_seconds("one " * 2_000)
+    t_large = _median_seconds("one " * 20_000)
+    baseline = max(t_small, 0.002)
+    assert t_large < baseline * 35, (
+        f"Expected linear scaling (<35x for 10x input), "
+        f"got small={t_small:.4f}s large={t_large:.4f}s ({t_large / baseline:.1f}x)"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -430,3 +440,120 @@ def test_item93_policy_version_propagates_to_approval_gate(tmp_path: Path) -> No
         "refund_payment", {"account_id": "acct_1", "amount_inr": 9000}
     )
     assert req.policy_version == "2026-12-28.1"
+
+
+# ---------------------------------------------------------------------------
+# Item 97 (#109): Plain approval must never lift the budget ceiling
+# ---------------------------------------------------------------------------
+
+
+def test_item97_plain_approval_never_lifts_budget_ceiling() -> None:
+    budget = BudgetTracker(max_cost_usd=1.00)
+    gate = HumanApprovalGate(approval_store=CallBoundApprovalStore())
+    executed: list[str] = []
+    prompts: list[ApprovalRequest] = []
+    next_decision: list[Any] = [True]
+
+    def callback(req: ApprovalRequest) -> Any:
+        prompts.append(req)
+        return next_decision[0]
+
+    harness = Harness(
+        allowed_tools=["call_api"],
+        budget=budget,
+        estimated_cost_usd=0.60,
+        approval_gate=gate,
+        approval_callback=callback,
+        trace=False,
+    )
+
+    @harness.govern
+    def call_api(step: str) -> str:
+        executed.append(step)
+        return step
+
+    # Call 1 (0.60 <= 1.00) executes within budget.
+    assert call_api("one") == "one"
+    assert executed == ["one"]
+
+    # Call 2 (would hit 1.20 > 1.00): plain True must NOT lift the ceiling.
+    next_decision[0] = True
+    with pytest.raises(GovernanceDenied) as exc_info:
+        call_api("two")
+    assert exc_info.value.reason_code is DenialReason.BUDGET_EXCEEDED
+    assert executed == ["one"]
+    assert prompts[-1].over_ceiling_exception is True
+    assert str(prompts[-1]).startswith("[OVER-CEILING EXCEPTION] ")
+    assert budget.max_cost_usd == 1.00
+
+    # Explicit allow_over_ceiling=True permits exactly this single call.
+    next_decision[0] = ApprovalDecision(
+        approved=True, approver="ops", allow_over_ceiling=True
+    )
+    assert call_api("two") == "two"
+    assert executed == ["one", "two"]
+    assert budget.max_cost_usd == 1.00
+
+    # Call 3 (1.80 > 1.00) with plain True is still denied.
+    next_decision[0] = True
+    with pytest.raises(GovernanceDenied) as exc_info_3:
+        call_api("three")
+    assert exc_info_3.value.reason_code is DenialReason.BUDGET_EXCEEDED
+    assert executed == ["one", "two"]
+
+
+# ---------------------------------------------------------------------------
+# Item 99 (#111): Resolver errors become typed GovernanceDenied (no KeyError)
+# ---------------------------------------------------------------------------
+
+
+def test_item99_resolver_error_becomes_governance_denied() -> None:
+    executed: list[str] = []
+
+    def broken_resolver(_tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        # Intentionally raise KeyError with a sensitive-looking key.
+        raise KeyError("secret_vendor_key")
+
+    gate = HumanApprovalGate(
+        rules=[ApprovalRule("pay_vendor", "amount_usd", gt=10)],
+        approval_store=CallBoundApprovalStore(),
+        payload_resolver=broken_resolver,
+    )
+    harness = Harness(
+        allowed_tools=["pay_vendor"],
+        approval_gate=gate,
+        approval_callback=lambda _req: True,
+        trace=False,
+    )
+
+    def raw_pay_vendor(vendor_id: str, amount_usd: float) -> str:
+        executed.append(vendor_id)
+        return vendor_id
+
+    pay_vendor = harness.wrap(raw_pay_vendor, name="pay_vendor")
+
+    # Normal approval path
+    with pytest.raises(GovernanceDenied) as exc_info:
+        pay_vendor("v_1", 50.0)
+    assert exc_info.value.reason_code is DenialReason.INVALID_APPROVAL
+    assert "KeyError" in str(exc_info.value)
+    assert "secret_vendor_key" not in str(exc_info.value)
+    assert executed == []
+
+    # Over-ceiling approval path
+    over_budget_harness = Harness(
+        allowed_tools=["pay_vendor"],
+        budget=BudgetTracker(max_cost_usd=0.10),
+        estimated_cost_usd=1.00,
+        approval_gate=gate,
+        approval_callback=lambda _req: True,
+        trace=False,
+    )
+    pay_vendor_over = over_budget_harness.wrap(raw_pay_vendor, name="pay_vendor")
+
+    with pytest.raises(GovernanceDenied) as exc_over:
+        pay_vendor_over("v_1", 50.0)
+    assert exc_over.value.reason_code is DenialReason.INVALID_APPROVAL
+    assert "KeyError" in str(exc_over.value)
+    assert "secret_vendor_key" not in str(exc_over.value)
+    assert executed == []

@@ -1186,6 +1186,8 @@ class Harness:
             None,
         )
 
+        protected = self.registry.get(tool_name).protected_params
+
         def bind(args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
             try:
                 bound = signature.bind_partial(*args, **kwargs)
@@ -1199,12 +1201,21 @@ class Harness:
                     kind=DenialReason.VALIDATION_ERROR,
                     tool=tool_name, arguments=kwargs,
                 ) from err
+            explicit = set(bound.arguments)
+            if var_keyword is not None:
+                explicit.update((bound.arguments.get(var_keyword) or {}).keys())
             bound.apply_defaults()
             arguments = dict(bound.arguments)
             if var_keyword is not None:
                 # **kwargs expand to top-level governed arguments,
                 # not a nested dict under the parameter name.
                 arguments.update(arguments.pop(var_keyword, {}) or {})
+            # Drop defaults injected by apply_defaults() for protected
+            # dependencies; keep any explicitly supplied value so
+            # coerce_arguments still denies spoofing (#93).
+            for param_name in protected:
+                if param_name not in explicit:
+                    arguments.pop(param_name, None)
             return arguments
 
         if is_async_callable(func):

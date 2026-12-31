@@ -1,24 +1,61 @@
 # Example Airframe policy reproducing the flagship demo (1 allow, 3 denials).
-# Validate with: airframe check examples/policy.yaml
+# Validate in CI or locally with: airframe check examples/policy.yaml
+
+# Revision label for this policy. Bound into call-bound approval tokens so
+# if the policy changes between human approval and execution, stale approvals
+# fail closed with policy_version_mismatch.
 version: "2026-12-28"
 
+# Explicit allowlist of tools this agent may call ([] denies everything).
+# Any tool not listed here (e.g. refund_payment in the demo) is blocked
+# before execution with not_allowlisted.
 allowed_tools:
   - get_balance
   - delete_customer_record
 
+# What to do if the local audit trace cannot be written.
+# - fail_closed (default): refuse to execute without an audit record.
+# - best_effort: log a warning and execute anyway.
 audit_policy: fail_closed
+
+# Write a local JSONL audit trace (0600 permissions) under .airframe/traces/
+# for every allow, deny, and error. Inspect with `airframe trace` / `airframe report`.
 trace: true
+
+# Flat per-call cost (USD) reserved from the budget *before* a tool executes,
+# preventing concurrent calls from overshooting the ceiling.
 estimated_cost_usd: 0.05
 
+# Spend circuit breaker (BudgetTracker). Atomic in-process reserve/reconcile/refund;
+# blocks calls with budget_exceeded before execution if the ceiling would be exceeded.
 budget:
+  # Total USD spend ceiling shared by calls on this harness (in-process only).
   max_cost_usd: 1.00
+  # Seconds before an unsettled reservation is reclaimed so a hung call cannot
+  # lock the budget forever. Set to null to disable expiry.
   reservation_ttl_seconds: 300
 
+# Failure-loop circuit breaker (StallDetector). Scoped per tool and counts only
+# *executed* errors (policy denials never trip it), so one broken tool stops
+# hammering a downstream service without locking out healthy tools.
+stall_detector:
+  # Consecutive executed failures on the same tool before its breaker opens
+  # and denies pre-execution with stall_detected.
+  stall_threshold: 3
+  # Seconds the breaker stays open before entering half-open and admitting one
+  # trial call (success closes it; failure reopens it). 0 retries immediately.
+  cooldown_seconds: 60
+
+# Human-approval breaker (HumanApprovalGate). Sensitive tool names (like
+# delete_customer_record) always pause for approval_callback; add `rules`
+# below for argument-aware triggers.
 approval:
+  # When true, plain bool callbacks are rejected and approvals must return an
+  # ApprovalDecision naming `approver`. Kept false here for the simple demo lambda.
   require_identity: false
   # To allow small refunds while pausing large ones, add refund_payment to
   # allowed_tools above and uncomment:
   # rules:
-  #   - tool: refund_payment
-  #     argument: amount_inr
-  #     gt: 5000
+  #   - tool: refund_payment    # tool name this rule applies to
+  #     argument: amount_inr    # argument (or dotted path like payment.amount) to inspect
+  #     gt: 5000                # trigger approval only when argument > 5000 (supports gt, lt, equals)

@@ -30,6 +30,8 @@ DENY   budget reserve $25.00 -> Cost budget exceeded on pre-flight reserve: ...
 
 ## 🚀 Quickstart
 
+New here? Read the 30-second [boundary page](docs/boundary.md) or the [6-step getting started guide](docs/getting-started.md).
+
 ### Option 1: Govern any MCP session
 
 ```python
@@ -208,6 +210,8 @@ Setting `OTEL_EXPORTER_OTLP_ENDPOINT` also enables the bridge. Installing the ex
 
 ## Documentation
 
+- **[Getting started](docs/getting-started.md)** — step-by-step from `airframe demo` to production wiring
+- **[What Airframe blocks vs. what your app brings](docs/boundary.md)** — half-page boundary summary
 - **[API reference](docs/API.md)** — tools, budget, sensors, PII, guards, adapters, telemetry
 - **[ADR 0002](docs/adr/0002-budget-concurrency-model.md)** — budget gate concurrency model
 - **[ADR 0003](docs/adr/0003-stall-breaker-scoping.md)** — stall breaker scoping
